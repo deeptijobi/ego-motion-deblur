@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Run every line of a plan file as its own process on ONE GPU, all at the same time, then wait.
+# Run every line of a plan file as its own process, all at the same time, then wait.
+# With --gres=gpu:N the lines go to the N GPUs round-robin (line 1 -> GPU 0, line 2 -> GPU 1, ...),
+# so put the heaviest runs first to spread them.
 # A line is the arguments of a python script in deblur/ (e.g. "train.py --model ours --seed 1 --bf16").
 # Lines starting with # are skipped. Each line logs to job_logs/<jobid>_<n>.log.
 # "&&" chains inside a line run in order (e.g. train, then predict).
@@ -16,14 +18,16 @@ PLAN=$(readlink -f "$1")
 cd "$CODE/deblur"
 echo "node $(hostname)  job $SLURM_JOB_ID  partition $SLURM_JOB_PARTITION  plan $PLAN"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
+NGPU=$(nvidia-smi -L | wc -l)
 n=0; pids=()
 while IFS= read -r line || [ -n "$line" ]; do
     [[ -z "${line// }" || "$line" == \#* ]] && continue
     n=$((n + 1))
     log="$R/job_logs/${SLURM_JOB_ID}_${n}.log"
     cmd=$(echo "$line" | sed "s#\(^\|&& *\)\([a-z_]*\.py\)#\1$PY \2#g")
-    echo "[$n] $cmd  -> $log"
-    bash -c "$cmd" > "$log" 2>&1 &
+    gpu=$(( (n - 1) % NGPU ))
+    echo "[$n] gpu $gpu: $cmd  -> $log"
+    CUDA_VISIBLE_DEVICES=$gpu bash -c "$cmd" > "$log" 2>&1 &
     pids+=($!)
 done < "$PLAN"
 fail=0
