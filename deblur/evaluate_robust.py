@@ -127,13 +127,14 @@ def main():
     # summary: condition x run (metadata-free runs shown once, as the reference)
     print(f"\nmean PSNR (dB), {args.split}")
     runs = list(dict.fromkeys(r["run"] for r in rows))
-    print(f"{'condition':20s}" + "".join(f"{r:>18s}" for r in runs))
+    cw = max(18, max(len(r) for r in runs) + 2)
+    print(f"{'condition':20s}" + "".join(f"{r:>{cw}s}" for r in runs))
     for cond in args.conditions:
         line = f"{cond:20s}"
         for run in runs:
             sel = [r["psnr"] for r in rows if r["run"] == run and
                    (r["condition"] == cond or r["model"] == "nafnet")]
-            line += f"{np.mean(sel):18.2f}" if sel else f"{'':18s}"
+            line += f"{np.mean(sel):{cw}.2f}" if sel else " " * cw
         print(line)
 
 
