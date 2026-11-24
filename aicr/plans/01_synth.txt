@@ -1,0 +1,5 @@
+# Dataset synthesis (same seeds as the intermediate report -> same synth/), one process per split,
+# then the operator checks of model.py (needs synth/val).
+synthesize.py --splits train
+synthesize.py --splits val && model.py
+synthesize.py --splits test

@@ -5,6 +5,13 @@ Train ours or NAFNet on synth/, then write test predictions.
   python train.py --model ours              # full run (resumes from runs/ours/last.pt if present)
   python train.py --model ours --predict    # best checkpoint -> preds/ours/<split>/...
 
+Experiment options (defaults = the intermediate-report runs):
+  --width 32 --steps 3 --seed 1     model width, unrolled steps (ours), seed
+  --run NAME                        run / prediction folder name (default: built from the options)
+  --bf16                            bfloat16 autocast instead of fp16 + GradScaler (B200 / RTX PRO 6000)
+  --preload                         decode the whole split into RAM once (fast GPUs wait on PNG decoding)
+  --batch, --iters, --workers, --time-limit
+
 Outputs:
   runs/<model>/best.pt, last.pt, log.csv
   preds/<model>/<index "blur" path>        (see HANDOFF.md section 6)
@@ -24,7 +31,7 @@ import torch.nn.functional as F
 from PIL import Image
 from torch.utils.data import Dataset, DataLoader
 
-from model import build_model, BlurOperator, crop_K
+from model import MODELS, build_model, BlurOperator, crop_K, motion_field
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SYNTH_ROOT = os.path.join(PROJECT_ROOT, "synth")
@@ -48,6 +55,10 @@ CFG = dict(
     time_limit_h=10,    # stops cleanly before this and saves last.pt
     num_workers=2,      # Windows: set 0 if the DataLoader errors
     amp=True,           # mixed precision (CUDA only)
+    amp_dtype="fp16",   # "bf16": no GradScaler needed
+    width=16,           # NAFNet width (denoiser and baselines)
+    n_steps=5,          # unrolled steps (ours)
+    preload=False,
     grad_clip=1.0,
     seed=0,
 )
@@ -89,24 +100,35 @@ class SynthDataset(Dataset):
     eval:  full frame. No flips: a flip would also need v, omega and K mirrored.
     """
 
-    def __init__(self, split, train, crop=256, margin=32, max_items=None):
+    def __init__(self, split, train, crop=256, margin=32, max_items=None, preload=False):
         path = os.path.join(SYNTH_ROOT, split, "index.csv")
         with open(path, newline="") as fh:
             self.rows = list(csv.DictReader(fh))
         if max_items:
             self.rows = self.rows[:max_items]
         self.train, self.crop, self.margin = train, crop, margin
+        # preload: uint8 images + fp16 depth in RAM (~2.4 MB per sample); DataLoader
+        # workers are forked afterwards and share it copy-on-write.
+        self.cache = [self._read(i) for i in range(len(self.rows))] if preload else None
 
     def __len__(self):
         return len(self.rows)
 
-    def __getitem__(self, i):
+    def _read(self, i):
         row = self.rows[i]
-        blur = load_png(os.path.join(SYNTH_ROOT, row["blur"]))
-        sharp = load_png(os.path.join(SYNTH_ROOT, row["sharp"]))
+        rgb = lambda p: np.asarray(Image.open(os.path.join(SYNTH_ROOT, p)).convert("RGB"))
         m = np.load(os.path.join(SYNTH_ROOT, row["meta"]))
+        return dict(blur=rgb(row["blur"]), sharp=rgb(row["sharp"]),
+                    depth=m["depth"].astype(np.float16), K=m["K"].astype(np.float32),
+                    v=m["v"].astype(np.float32), omega=m["omega"].astype(np.float32),
+                    T=float(m["T"]))
+
+    def __getitem__(self, i):
+        m = self.cache[i] if self.cache is not None else self._read(i)
+        to_t = lambda a: torch.from_numpy(a.transpose(2, 0, 1).astype(np.float32) / 255.0)
+        blur, sharp = to_t(m["blur"]), to_t(m["sharp"])
         depth = torch.from_numpy(m["depth"].astype(np.float32))
-        K = torch.from_numpy(m["K"].astype(np.float32))
+        K = torch.from_numpy(m["K"].copy())
 
         if self.train:
             H, W = depth.shape
@@ -119,9 +141,9 @@ class SynthDataset(Dataset):
             K = crop_K(K, x0, y0)
 
         return dict(blur=blur, sharp=sharp, depth=depth, K=K,
-                    v=torch.from_numpy(m["v"].astype(np.float32)),
-                    omega=torch.from_numpy(m["omega"].astype(np.float32)),
-                    T=torch.tensor(float(m["T"]), dtype=torch.float32),
+                    v=torch.from_numpy(m["v"].copy()),
+                    omega=torch.from_numpy(m["omega"].copy()),
+                    T=torch.tensor(m["T"], dtype=torch.float32),
                     idx=i)
 
 
@@ -133,11 +155,19 @@ def worker_seed(worker_id):
 # ---------------------------------------------------------------------------
 # Forward pass shared by train / val / predict
 # ---------------------------------------------------------------------------
-def run_model(model, name, batch, device, amp):
-    """Returns the prediction in sRGB, (B, 3, h, w), float32."""
+def run_model(model, name, batch, device, amp, amp_dtype="fp16"):
+    """Returns the prediction in sRGB, (B, 3, h, w), float32.
+    `name` is the model type (ours / nafnet / nafnet_motion)."""
     blur = batch["blur"].to(device, non_blocking=True)
-    with torch.autocast(device.type, dtype=torch.float16, enabled=amp):
-        if name == "ours":
+    dtype = torch.bfloat16 if amp_dtype == "bf16" else torch.float16
+    with torch.autocast(device.type, dtype=dtype, enabled=amp):
+        if name == "nafnet_motion":
+            with torch.autocast(device.type, enabled=False):
+                motion = motion_field(batch["depth"].to(device), batch["v"].to(device),
+                                      batch["omega"].to(device), batch["T"].to(device),
+                                      batch["K"].to(device))
+            out = model(blur, motion)
+        elif name == "ours":
             with torch.autocast(device.type, enabled=False):     # geometry in fp32
                 op = BlurOperator(batch["depth"].to(device), batch["v"].to(device),
                                   batch["omega"].to(device), batch["T"].to(device),
@@ -165,7 +195,7 @@ def validate(model, name, loader, device, cfg):
     p_model, p_blur, n = 0.0, 0.0, 0
     for batch in loader:
         sharp = batch["sharp"].to(device)
-        out = run_model(model, name, batch, device, cfg["amp"])
+        out = run_model(model, name, batch, device, cfg["amp"], cfg["amp_dtype"])
         b = sharp.shape[0]
         p_model += psnr(out, sharp, cfg["val_border"]) * b
         p_blur += psnr(batch["blur"].to(device), sharp, cfg["val_border"]) * b
@@ -182,21 +212,38 @@ def cosine_lr(it, cfg):
     return cfg["lr_min"] + 0.5 * (cfg["lr"] - cfg["lr_min"]) * (1 + math.cos(math.pi * t))
 
 
-def train(name, quick):
-    cfg = dict(CFG, **(QUICK if quick else {}))
+def run_name(name, cfg):
+    """Default run folder: the model name, plus every option that differs from CFG."""
+    parts = [name]
+    if cfg["width"] != CFG["width"]:
+        parts.append(f"w{cfg['width']}")
+    if name == "ours" and cfg["n_steps"] != CFG["n_steps"]:
+        parts.append(f"K{cfg['n_steps']}")
+    if cfg["seed"] != CFG["seed"]:
+        parts.append(f"s{cfg['seed']}")
+    return "_".join(parts)
+
+
+def train(name, quick, cfg, run):
+    cfg = dict(cfg, **(QUICK if quick else {}))
     torch.manual_seed(cfg["seed"])
     np.random.seed(cfg["seed"])
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     cfg["amp"] = cfg["amp"] and device.type == "cuda"
-    run_dir = os.path.join(RUNS_ROOT, name + ("_quick" if quick else ""))
+    use_scaler = cfg["amp"] and cfg["amp_dtype"] == "fp16"
+    run_dir = os.path.join(RUNS_ROOT, run + ("_quick" if quick else ""))
     os.makedirs(run_dir, exist_ok=True)
 
-    model = build_model(name).to(device)
+    model = build_model(name, cfg["width"], cfg["n_steps"]).to(device)
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"model {name}: {n_params / 1e6:.3f}M params, device {device}, amp {cfg['amp']}")
+    print(f"model {name} (run {run}): {n_params / 1e6:.3f}M params, device {device}, "
+          f"amp {cfg['amp']} {cfg['amp_dtype'] if cfg['amp'] else ''}")
 
-    train_ds = SynthDataset("train", True, cfg["crop"], cfg["margin"])
-    val_ds = SynthDataset("val", False, max_items=cfg["max_val"])
+    t0 = time.time()
+    train_ds = SynthDataset("train", True, cfg["crop"], cfg["margin"], preload=cfg["preload"])
+    val_ds = SynthDataset("val", False, max_items=cfg["max_val"], preload=cfg["preload"])
+    if cfg["preload"]:
+        print(f"preloaded train + val in {time.time() - t0:.0f} s")
     train_dl = DataLoader(train_ds, batch_size=cfg["batch"], shuffle=True, drop_last=True,
                           num_workers=cfg["num_workers"], pin_memory=device.type == "cuda",
                           worker_init_fn=worker_seed, persistent_workers=cfg["num_workers"] > 0)
@@ -205,7 +252,7 @@ def train(name, quick):
 
     opt = torch.optim.AdamW(model.parameters(), lr=cfg["lr"], betas=cfg["betas"],
                             weight_decay=cfg["weight_decay"])
-    scaler = torch.amp.GradScaler(device.type, enabled=cfg["amp"])
+    scaler = torch.amp.GradScaler(device.type, enabled=use_scaler)
 
     # Resume
     it, best = 0, -float("inf")
@@ -218,7 +265,7 @@ def train(name, quick):
 
     def save(path):
         torch.save(dict(model=model.state_dict(), opt=opt.state_dict(), scaler=scaler.state_dict(),
-                        it=it, best=best, cfg=cfg, name=name), path)
+                        it=it, best=best, cfg=cfg, name=name, run=run), path)
 
     log_path = os.path.join(run_dir, "log.csv")
     log_new = not os.path.exists(log_path)
@@ -242,7 +289,7 @@ def train(name, quick):
                 g["lr"] = lr
 
             sharp = batch["sharp"].to(device, non_blocking=True)
-            out = run_model(model, name, batch, device, cfg["amp"])
+            out = run_model(model, name, batch, device, cfg["amp"], cfg["amp_dtype"])
             loss = F.l1_loss(out, sharp)
             if not torch.isfinite(loss):
                 raise RuntimeError(f"loss is {loss.item()} at iteration {it}; "
@@ -292,23 +339,31 @@ def train(name, quick):
 
 
 @torch.no_grad()
-def predict(name, split="test"):
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    ck_path = os.path.join(RUNS_ROOT, name, "best.pt")
+def load_run(run, device):
+    """best.pt of runs/<run> -> (model in eval mode, model type, cfg, checkpoint)."""
+    ck_path = os.path.join(RUNS_ROOT, run, "best.pt")
     ck = torch.load(ck_path, map_location=device, weights_only=False)
-    model = build_model(name).to(device)
+    cfg = dict(CFG, **ck["cfg"])            # checkpoints from before the options -> defaults
+    name = ck["name"]
+    model = build_model(name, cfg["width"], cfg["n_steps"]).to(device)
     model.load_state_dict(ck["model"])
     model.eval()
-    amp = ck["cfg"]["amp"] and device.type == "cuda"
-    print(f"loaded {ck_path} (iteration {ck['it']}, val PSNR {ck['best']:.2f} dB)")
+    print(f"loaded {ck_path} ({name}, iteration {ck['it']}, val PSNR {ck['best']:.2f} dB)")
+    return model, name, cfg, ck
+
+
+def predict(run, split="test"):
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model, name, cfg, ck = load_run(run, device)
+    amp = cfg["amp"] and device.type == "cuda"
 
     ds = SynthDataset(split, False)
     dl = DataLoader(ds, batch_size=1, shuffle=False, num_workers=CFG["num_workers"])
     for n, batch in enumerate(dl):
         row = ds.rows[int(batch["idx"][0])]
-        out = run_model(model, name, batch, device, amp)[0].clamp(0, 1)
+        out = run_model(model, name, batch, device, amp, cfg["amp_dtype"])[0].clamp(0, 1)
         out8 = (out.cpu().numpy().transpose(1, 2, 0) * 255).round().astype(np.uint8)
-        dst = os.path.join(PREDS_ROOT, name, row["blur"])
+        dst = os.path.join(PREDS_ROOT, run, row["blur"])
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         Image.fromarray(out8).save(dst)
 
@@ -318,17 +373,31 @@ def predict(name, split="test"):
             shutil.copyfile(os.path.join(SYNTH_ROOT, row["blur"]), ref)
         if (n + 1) % 100 == 0:
             print(f"  {n + 1}/{len(ds)}", flush=True)
-    print(f"wrote {len(ds)} predictions to {os.path.join(PREDS_ROOT, name, split)}")
+    print(f"wrote {len(ds)} predictions to {os.path.join(PREDS_ROOT, run, split)}")
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", choices=["ours", "nafnet"], required=True)
+    ap.add_argument("--model", choices=MODELS, required=True)
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--predict", action="store_true")
     ap.add_argument("--split", default="test")
+    ap.add_argument("--run", help="run folder name (default: from the options)")
+    ap.add_argument("--width", type=int, default=CFG["width"])
+    ap.add_argument("--steps", type=int, default=CFG["n_steps"], help="unrolled steps (ours)")
+    ap.add_argument("--seed", type=int, default=CFG["seed"])
+    ap.add_argument("--batch", type=int, default=CFG["batch"])
+    ap.add_argument("--iters", type=int, default=CFG["iters"])
+    ap.add_argument("--workers", type=int, default=CFG["num_workers"])
+    ap.add_argument("--time-limit", type=float, default=CFG["time_limit_h"], help="hours")
+    ap.add_argument("--bf16", action="store_true")
+    ap.add_argument("--preload", action="store_true")
     args = ap.parse_args()
+    cfg = dict(CFG, width=args.width, n_steps=args.steps, seed=args.seed, batch=args.batch,
+               iters=args.iters, num_workers=args.workers, time_limit_h=args.time_limit,
+               amp_dtype="bf16" if args.bf16 else "fp16", preload=args.preload)
+    run = args.run or run_name(args.model, cfg)
     if args.predict:
-        predict(args.model, args.split)
+        predict(run, args.split)
     else:
-        train(args.model, args.quick)
+        train(args.model, args.quick, cfg, run)

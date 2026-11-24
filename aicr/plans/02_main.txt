@@ -1,0 +1,12 @@
+# Job A: reproduction (seed 0, original settings: fp16, batch 4, 30k iterations) + 2 more seeds
+# of each model + the physics-as-input baseline. Each line trains, then writes test predictions.
+# --preload only changes where the samples are read from, not what they are.
+train.py --model ours --preload --time-limit 22 && train.py --model ours --predict
+train.py --model nafnet --preload --time-limit 22 && train.py --model nafnet --predict
+train.py --model nafnet_motion --preload --time-limit 22 && train.py --model nafnet_motion --predict
+train.py --model ours --seed 1 --preload --time-limit 22 && train.py --model ours --seed 1 --predict
+train.py --model ours --seed 2 --preload --time-limit 22 && train.py --model ours --seed 2 --predict
+train.py --model nafnet --seed 1 --preload --time-limit 22 && train.py --model nafnet --seed 1 --predict
+train.py --model nafnet --seed 2 --preload --time-limit 22 && train.py --model nafnet --seed 2 --predict
+train.py --model nafnet_motion --seed 1 --preload --time-limit 22 && train.py --model nafnet_motion --seed 1 --predict
+train.py --model nafnet_motion --seed 2 --preload --time-limit 22 && train.py --model nafnet_motion --seed 2 --predict

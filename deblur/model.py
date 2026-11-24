@@ -194,6 +194,11 @@ NAFNET_2M = dict(img_channel=3, width=16, middle_blk_num=2,
                  enc_blk_nums=[1, 1, 2, 4], dec_blk_nums=[1, 1, 1, 1])   # 1.99M params
 
 
+def nafnet_cfg(width=16):
+    """NAFNET_2M at another width (16 -> 1.99M, 32 -> 7.9M, 64 -> ~31M params)."""
+    return dict(NAFNET_2M, width=width)
+
+
 class UnrolledDeblur(nn.Module):
     """
     n_steps data + denoiser steps with one shared NAFNet.
@@ -202,9 +207,9 @@ class UnrolledDeblur(nn.Module):
     so alpha = 1 is a safe start.
     """
 
-    def __init__(self, n_steps=5, alpha_init=1.0, use_checkpoint=True):
+    def __init__(self, n_steps=5, alpha_init=1.0, use_checkpoint=True, width=16):
         super().__init__()
-        self.denoiser = NAFNet(**NAFNET_2M)
+        self.denoiser = NAFNet(**nafnet_cfg(width))
         alpha_raw = math.log(math.expm1(alpha_init))            # inverse softplus
         self.alpha_raw = nn.Parameter(torch.full((n_steps,), alpha_raw))
         self.n_steps = n_steps
@@ -231,13 +236,68 @@ class UnrolledDeblur(nn.Module):
         return x
 
 
-def build_model(name):
-    """'ours' -> unrolled network, called as model(y, op).
-    'nafnet' -> image-only baseline with the same denoiser, called as model(y)."""
+MOTION_SCALE = 16.0     # px; motion-field channels are divided by this
+
+
+def motion_field(Z, v, omega, T, K):
+    """
+    Per-pixel displacement (px) at the start and the end of the exposure, from the same
+    geometry as A (constant velocity): (B, 4, h, w) = (du, dv) at tau = -T/2 and +T/2,
+    divided by MOTION_SCALE. This is "physics as input" for the nafnet_motion baseline.
+    Pixels whose point leaves the camera get 0.
+    """
+    B, h, w = Z.shape
+    grids = displacement_grids(Z.float(), v.float(), omega.float(), T.float(), K.float(), N=2)
+    src = torch.stack([(grids[..., 0] + 1) * (w - 1) / 2,
+                       (grids[..., 1] + 1) * (h - 1) / 2], dim=-1)          # (B, 2, h, w, 2)
+    vv, uu = torch.meshgrid(torch.arange(h, device=Z.device, dtype=torch.float32),
+                            torch.arange(w, device=Z.device, dtype=torch.float32), indexing="ij")
+    disp = torch.stack([uu, vv], dim=-1) - src                              # p - src = displacement
+    invalid = (grids == 2.0).all(-1, keepdim=True)                         # nan_to_num marker
+    disp = torch.where(invalid, torch.zeros_like(disp), disp)
+    return (disp.permute(0, 1, 4, 2, 3).reshape(B, 4, h, w) / MOTION_SCALE).float()
+
+
+class NAFNetMotion(NAFNet):
+    """
+    NAFNet that also sees the motion field: the first conv takes 3 + 4 channels,
+    the global residual still adds the image only. Same body as the baseline.
+    """
+
+    def __init__(self, width=16, motion_channels=4):
+        super().__init__(**nafnet_cfg(width))
+        self.intro = nn.Conv2d(3 + motion_channels, width, kernel_size=3, padding=1, bias=True)
+
+    def forward(self, img, motion):
+        B, C, H, W = img.shape
+        inp = self.check_image_size(img)
+        x = self.intro(self.check_image_size(torch.cat([img, motion.to(img.dtype)], dim=1)))
+        encs = []
+        for encoder, down in zip(self.encoders, self.downs):
+            x = encoder(x)
+            encs.append(x)
+            x = down(x)
+        x = self.middle_blks(x)
+        for decoder, up, enc_skip in zip(self.decoders, self.ups, encs[::-1]):
+            x = decoder(up(x) + enc_skip)
+        x = self.ending(x) + inp
+        return x[:, :, :H, :W]
+
+
+MODELS = ("ours", "nafnet", "nafnet_motion")
+
+
+def build_model(name, width=16, n_steps=5):
+    """'ours'          -> unrolled network, called as model(y, op)    (y in linear light)
+    'nafnet'        -> image-only baseline, called as model(y)        (sRGB)
+    'nafnet_motion' -> baseline + motion field, model(y, motion)      (sRGB)
+    Defaults reproduce the intermediate-report models (width 16, 5 steps)."""
     if name == "ours":
-        return UnrolledDeblur()
+        return UnrolledDeblur(n_steps=n_steps, width=width)
     if name == "nafnet":
-        return NAFNet(**NAFNET_2M)
+        return NAFNet(**nafnet_cfg(width))
+    if name == "nafnet_motion":
+        return NAFNetMotion(width=width)
     raise ValueError(f"unknown model {name!r}")
 
 
@@ -308,16 +368,19 @@ if __name__ == "__main__":
 
     # 3. Both models: size, forward and backward on a 256 x 256 batch
     B, h = 2, 256
-    op = BlurOperator(torch.full((B, h, h), 3.0, device=device),
-                      torch.tensor([[0.1, 0.0, 0.05], [0.0, 0.05, 0.1]], device=device),
-                      torch.tensor([[0.0, 0.01, 0.0], [0.005, 0.0, 0.002]], device=device),
-                      torch.full((B,), 0.2, device=device),
-                      crop_K(torch.tensor([[320.0, 0, 320], [0, 320, 240], [0, 0, 1]],
-                                          device=device), 192, 112).expand(B, 3, 3))
-    for name in ("ours", "nafnet"):
+    op_Z = torch.full((B, h, h), 3.0, device=device)
+    op_v = torch.tensor([[0.1, 0.0, 0.05], [0.0, 0.05, 0.1]], device=device)
+    op_w = torch.tensor([[0.0, 0.01, 0.0], [0.005, 0.0, 0.002]], device=device)
+    op_T = torch.full((B,), 0.2, device=device)
+    op_K = crop_K(torch.tensor([[320.0, 0, 320], [0, 320, 240], [0, 0, 1]],
+                               device=device), 192, 112).expand(B, 3, 3)
+    op = BlurOperator(op_Z, op_v, op_w, op_T, op_K)
+    motion = motion_field(op_Z, op_v, op_w, op_T, op_K)
+    for name in MODELS:
         model = build_model(name).to(device).train()
         y = torch.rand(B, 3, h, h, device=device)
-        out = model(y, op) if name == "ours" else model(y)
+        out = (model(y, op) if name == "ours" else
+               model(y, motion) if name == "nafnet_motion" else model(y))
         out.mean().backward()
         n = sum(p.numel() for p in model.parameters())
         print(f"{name:7s}    {n / 1e6:.3f}M params, output {tuple(out.shape)}, backward ok")

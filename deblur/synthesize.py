@@ -270,10 +270,15 @@ def run_split(split, trajs):
 
 
 if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--splits", nargs="+", default=["train", "val", "test"],
+                    help="each split writes its own index.csv, so splits can run as parallel processes")
+    args = ap.parse_args()
     print("device:", DEVICE)
     splits = assign_splits()
     for s in ("train", "val", "test"):
         print(f"{s}: {[f'{e}/{d}/{t}' for e, d, t, _ in splits[s]]}")
-    for s in ("train", "val", "test"):
+    for s in args.splits:
         run_split(s, splits[s])
     print("done")

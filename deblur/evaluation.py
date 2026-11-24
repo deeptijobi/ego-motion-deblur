@@ -6,7 +6,8 @@ Ground truth is synth/.../sharp (it has the same gain as the blurry image),
 never the original TartanAir frame. A border of BORDER px is ignored on every
 side, because the warp's border padding makes that band unreliable.
 
-Run:  python evaluate.py            (after: python train.py --model <m> --predict)
+Run:  python evaluation.py [--models ours nafnet ...]   (after: python train.py --model <m> --predict)
+      --models lists folders of preds/ (default: ours nafnet); "blurry" is always included.
 Writes: outputs/eval_<split>.csv     (one row per image and model)
         prints a table: model x exposure (mean PSNR / SSIM)
 
@@ -112,9 +113,10 @@ def summarize(results):
     n_img = sum(1 for r in results if r["model"] == models[0])
 
     print(f"\nPSNR (dB) / SSIM, {n_img} {SPLIT} images, {len(Ts)} exposures")
-    print(f"{'model':10s}" + "".join(f"{c:18s}" for c in cols))
+    wid = max(10, max(len(m) for m in models) + 2)
+    print(f"{'model':{wid}s}" + "".join(f"{c:18s}" for c in cols))
     for m in models:
-        print(f"{m:10s}" + "".join(f"{p:6.2f} / {s:.3f}    " for p, s in table[m]))
+        print(f"{m:{wid}s}" + "".join(f"{p:6.2f} / {s:.3f}    " for p, s in table[m]))
 
     if "blurry" in table and len(models) > 1:
         print("\ngain over blurry")
@@ -122,8 +124,15 @@ def summarize(results):
             if m == "blurry":
                 continue
             gains = [(p - pb, s - sb) for (p, s), (pb, sb) in zip(table[m], table["blurry"])]
-            print(f"{m:10s}" + "".join(f"{dp:+6.2f} / {ds:+.3f}   " for dp, ds in gains))
+            print(f"{m:{wid}s}" + "".join(f"{dp:+6.2f} / {ds:+.3f}   " for dp, ds in gains))
 
 
 if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--models", nargs="+", default=MODELS[1:])
+    ap.add_argument("--split", default=SPLIT)
+    args = ap.parse_args()
+    MODELS = ["blurry"] + [m for m in args.models if m != "blurry"]
+    SPLIT = args.split
     summarize(evaluate())
