@@ -5,7 +5,7 @@ Train ours or NAFNet on synth/, then write test predictions.
   python train.py --model ours              # full run (resumes from runs/ours/last.pt if present)
   python train.py --model ours --predict    # best checkpoint -> preds/ours/<split>/...
 
-Experiment options (defaults = the intermediate-report runs):
+Experiment options:
   --width 32 --steps 3 --seed 1     model width, unrolled steps (ours), seed
   --run NAME                        run / prediction folder name (default: built from the options)
   --bf16                            bfloat16 autocast instead of fp16 + GradScaler (B200 / RTX PRO 6000)
