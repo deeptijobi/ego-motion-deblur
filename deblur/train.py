@@ -14,7 +14,7 @@ Experiment options (defaults = the intermediate-report runs):
 
 Outputs:
   runs/<model>/best.pt, last.pt, log.csv
-  preds/<model>/<index "blur" path>        (see HANDOFF.md section 6)
+  preds/<model>/<index "blur" path>        
   preds/blurry/<index "blur" path>         (the input itself, as the no-processing reference)
 """
 
