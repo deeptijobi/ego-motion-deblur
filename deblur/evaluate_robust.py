@@ -1,5 +1,5 @@
 """
-Robustness to imperfect metadata (HANDOFF limitation 2). Test-time only: the trained
+Robustness to imperfect metadata. Test-time only: the trained
 checkpoints are used unchanged; v, omega and depth handed to the model are perturbed.
 
   python evaluate_robust.py --runs ours nafnet_motion nafnet          # all conditions
