@@ -1,10 +1,9 @@
 """
-Main results table of the report from outputs/eval_test.csv (written by evaluation.py):
-mean PSNR / SSIM per model and exposure, mean +- std over the three training seeds,
-and paired per-image bootstrap 95 % confidence intervals of PSNR / SSIM differences.
+Results table from outputs/eval_test.csv: mean PSNR / SSIM per model and exposure,
+mean +- std over the 3 seeds, and paired per-image bootstrap 95% CIs of the differences.
 
-Run:  python summarize_results.py            (after evaluation.py --models ...)
-Writes outputs/summary_test.txt as well as printing it.
+  python summarize_results.py   (after evaluation.py --models ...)
+Also writes outputs/summary_test.txt.
 """
 import os
 import sys

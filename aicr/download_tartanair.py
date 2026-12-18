@@ -1,13 +1,11 @@
 """
-Download the TartanAir V1 zips this project uses (Hard, left camera, image + depth)
-from the official AirLab server (public, anonymous read), then unzip into <root>/data.
+Download the TartanAir V1 zips we use (Hard, left camera, image + depth) from the AirLab
+server (anonymous) and unzip into <root>/data.
 
   python aicr/download_tartanair.py <project_root> [--envs a b c]
 
-Each zip is fetched as a single stream (the server rejects ranged multipart
-requests with 412), several files in parallel. Finished zips are skipped.
-zipfile does not restore the 2020 timestamps stored in the zips, so the
-extracted files get the current mtime (AICR scratch is purged by mtime).
+Each zip is one stream since the server returns 412 for ranged requests. Already finished
+zips are skipped. Extracted files get the current mtime, which is what we want on scratch.
 """
 import argparse
 import os

@@ -1,14 +1,11 @@
 """
-Demo: deblur the three test images in demo_data/ (one per exposure T = 0.25, 0.5, 1.0) with
-trained models and print their PSNR / SSIM. Needs only the model weights (see README.txt,
-"Trained weights"), not the TartanAir data.
+Deblur the three images in demo_data/ (T = 0.25, 0.5, 1.0) and print PSNR / SSIM.
+Only needs the weights in runs/<model>/best.pt (see README.txt), not TartanAir.
 
-  python demo.py                                   # models: nafnet nafnet_motion ours
+  python demo.py                 # nafnet nafnet_motion ours
   python demo.py --models ours ours_K8 nafnet_motion_w32 --cpu
 
-Each model is loaded from runs/<model>/best.pt. Writes demo_output.png (crops: blurry input,
-every model, sharp target) next to this file. Runs in a few seconds on a GPU and in about a
-minute on a CPU.
+Saves demo_output.png (crops of blurry, each model, sharp). Few seconds on GPU, ~1 min on CPU.
 """
 import argparse
 import glob
@@ -22,12 +19,12 @@ from PIL import Image
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "deblur"))
 
-from evaluation import crop_border, psnr, ssim   # noqa: E402  (same metrics as the paper)
-from train import load_run, run_model            # noqa: E402
+from evaluation import crop_border, psnr, ssim  # noqa: E402
+from train import load_run, run_model  # noqa: E402
 
 
 def load_sample(prefix):
-    """Same tensors as train.SynthDataset for a full test frame, with a batch dimension."""
+    # same tensors as train.SynthDataset, plus batch dim
     rgb = lambda s: torch.from_numpy(np.asarray(Image.open(f"{prefix}_{s}.png").convert("RGB"))
                                      .transpose(2, 0, 1).astype(np.float32) / 255.0)[None]
     m = np.load(f"{prefix}_meta.npz")
@@ -49,7 +46,7 @@ def main():
     dev = torch.device("cpu" if a.cpu or not torch.cuda.is_available() else "cuda")
     prefixes = sorted(p[:-len("_meta.npz")] for p in glob.glob(os.path.join(HERE, "demo_data", "*_meta.npz")))
     samples = sorted((load_sample(p) for p in prefixes), key=lambda s: float(s["T"]))
-    q = lambda x: np.round(to_np(x) * 255) / 255           # 8-bit, as the saved predictions
+    q = lambda x: np.round(to_np(x) * 255) / 255  # 8-bit like the saved preds
 
     rows = [[to_np(s["blur"]) for s in samples]]
     print(f"{'model':20s}" + "".join(f"{f'T={float(s['T']):g}':>16s}" for s in samples))
@@ -70,7 +67,7 @@ def main():
         rows.append(outs)
     rows.append([to_np(s["sharp"]) for s in samples])
 
-    # figure: a 160 x 160 crop of each image (where the blurry input differs most from the target)
+    # 160x160 crop where blurry differs most from sharp
     crops = []
     for j, s in enumerate(samples):
         err = np.abs(to_np(s["blur"]) - to_np(s["sharp"])).mean(-1)

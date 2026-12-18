@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# One-time setup on a CPU node: project venv (torch cu128 for B200 / RTX PRO 6000),
-# TartanAir download + unzip into $R/data, and the data/synth/runs/... links inside $CODE.
+# one-time setup on a CPU node: venv (torch cu128 for B200 / RTX PRO 6000), TartanAir
+# download into $R/data, and symlinks for data/synth/runs/... inside $CODE
 #   aicr/submit_limited.sh --no-wait aicr/setup.sbatch
 #SBATCH --partition=cpu
 #SBATCH --cpus-per-task=8
@@ -19,7 +19,7 @@ if [ ! -x "$PY" ]; then
 fi
 "$PY" -c "import sys, torch; print('python', sys.version.split()[0], 'torch', torch.__version__, 'cuda build', torch.version.cuda)"
 
-# Folders live next to code/; the scripts expect them inside the project root (= code/).
+# folders live next to code/ but the scripts look for them inside code/
 for d in data synth runs preds outputs; do
     mkdir -p "$R/$d"
     [ -e "$CODE/$d" ] || ln -s "$R/$d" "$CODE/$d"

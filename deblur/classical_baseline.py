@@ -1,14 +1,13 @@
 """
-Classical non-blind iterative deconvolution baselines with the SAME known operator A as ours
-(no learning): the "physics-only" reconstruction.
+Non-learned baselines: iterative deconvolution using the same known blur operator A.
 
-  SART (preconditioned Landweber):  x <- x - alpha * A^T(Ax - y) / A^T(1)
-  Richardson-Lucy (multiplicative):  x <- x * A^T(y / Ax) / A^T(1)
+  SART:             x <- x - alpha * A^T(Ax - y) / A^T(1)
+  Richardson-Lucy:  x <- x * A^T(y / Ax) / A^T(1)
 
-Both start from x0 = y in linear light. Both are semi-convergent on noisy data (noise is amplified
-after some iterations), so the number of iterations is chosen on val and then applied to test.
+Both start at x0 = y (linear light). They start amplifying noise after a while,
+so pick the iteration count on val and use it on test.
 
-  python classical_baseline.py            # val sweep, then test at the best iteration count
+python classical_baseline.py
 Writes outputs/classical_<split>.csv (one row per image, method, iteration count).
 """
 import csv
@@ -27,7 +26,7 @@ OUT_DIR = os.path.join(PROJECT_ROOT, "outputs")
 
 def psnr_each(pred, gt):
     p = pred.clamp(0, 1)[..., BORDER:-BORDER, BORDER:-BORDER]
-    p = torch.round(p * 255) / 255                      # 8-bit output, as in evaluation.py
+    p = torch.round(p * 255) / 255  # 8-bit, like evaluation.py
     g = gt[..., BORDER:-BORDER, BORDER:-BORDER]
     mse = ((p - g) ** 2).flatten(1).mean(1).clamp_min(1e-10)
     return (10 * torch.log10(1 / mse)).tolist()

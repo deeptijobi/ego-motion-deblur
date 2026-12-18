@@ -1,17 +1,12 @@
 """
-Final-report CPU analyses on saved test predictions.
+Extra CPU analyses on saved test predictions:
+  - PSNR near depth edges (|log Z| jump > 0.1, dilated 4 px) vs the rest; the warp model
+    doesn't handle occlusions so this is where it should fail
+  - fraction of the blurry input's error removed per radial frequency band (negative = model adds error)
+  - block bootstrap CIs, resampling whole frames / whole trajectories instead of single images
 
-1. Depth edges: pixels within 4 px of a depth discontinuity (|log Z| jump > 0.1 between
-   neighbours) are where the warp model is wrong (occlusion / disocclusion; neither the
-   synthesis nor the operator models it). PSNR there vs. elsewhere, per model.
-2. Frequency bands: error energy per radial frequency band of the luminance FFT; reported as
-   the fraction of the blurry input's error in that band that a model removes,
-   1 - E_model(band) / E_blurry(band) (negative = the model adds error there).
-3. Block bootstrap: 95 % CI of PSNR differences resampling whole frames (all exposures of a
-   frame together) and whole trajectories, instead of single images.
-
-  python analyze_more.py --models nafnet nafnet_motion ours ...   (predictions in preds/<model>;
-  the block bootstrap reads outputs/eval_test.csv from evaluation.py)
+  python analyze_more.py --models nafnet nafnet_motion ours ...
+(predictions in preds/<model>; the bootstrap reads outputs/eval_test.csv)
 """
 import argparse
 import csv
@@ -28,12 +23,12 @@ SYNTH = os.path.join(PROJECT_ROOT, "synth")
 OUT = os.path.join(PROJECT_ROOT, "outputs", "final")
 B = 32
 def parse_model(m):
-    """'name' -> predictions in preds/<name>; 'name=folder' -> predictions in that folder."""
+    # 'name' -> preds/<name>, 'name=folder' -> folder
     n, _, folder = m.partition("=")
     return n, os.path.abspath(folder) if folder else os.path.join(PROJECT_ROOT, "preds", n)
 
 
-BANDS = [(0, .05), (.05, .1), (.1, .2), (.2, .35), (.35, .71)]   # cycles / px (radial)
+BANDS = [(0, .05), (.05, .1), (.1, .2), (.2, .35), (.35, .71)]  # cycles/px, radial
 
 
 def load(p):

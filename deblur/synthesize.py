@@ -1,26 +1,15 @@
 """
-Dataset synthesis: sharp TartanAir frames -> blurry/sharp pairs + metadata,
-written straight into train / val / test folders.
+Build the blurry/sharp dataset from TartanAir frames into synth/{train,val,test}.
 
-Reuses:
-  flow_test.py   geometry (backproject, transform_points, project)  -- validated
-  velocities.py  pose loading, NED -> optical, velocities
-  blur.py        colour conversion, warping, averaging, noise
+Splits are by trajectory/env, not by frame. Each sample gets random exposure T,
+noise and gain. Blur follows the real camera path (poses t-1, t, t+1), not
+constant velocity, so it isn't the same operator the network uses.
 
-Adds:
-  - splits by trajectory / environment (never by random frames)
-  - per-sample randomization: exposure T, shot/read noise, gain
-  - motion along the TRUE camera path (poses t-1, t, t+1) instead of
-    constant velocity, so the synthesis differs from the network's operator
+Output per sample: blur/<frame>_<k>.png, sharp/<frame>_<k>.png (same gain as blur),
+meta/<frame>_<k>.npz (v, omega, T, depth, K, ...), plus <split>/index.csv with
+paths relative to synth/.
 
-Output:
-  synth/<split>/<env>_<diff>_<traj>/blur/<frame>_<k>.png
-  synth/<split>/<env>_<diff>_<traj>/sharp/<frame>_<k>.png   (same gain as blur)
-  synth/<split>/<env>_<diff>_<traj>/meta/<frame>_<k>.npz   (v, omega, T, depth, K, ...)
-  synth/<split>/index.csv   (paths relative to SYNTH_ROOT, so the folder can be moved)
-
-Run:  python synthesize.py
-Safe to stop and re-run: finished samples are skipped.
+python synthesize.py   (finished samples are skipped, so it can be restarted)
 """
 
 import csv
@@ -39,51 +28,40 @@ from velocities import load_poses, ned_to_optical, velocities
 from blur import (srgb_to_linear, linear_to_srgb, to_sampling_grid, blur_linear,
                   saturate_and_noise, load_rgb)
 
-# ---------------------------------------------------------------------------
-# Paths
-# ---------------------------------------------------------------------------
-
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_ROOT = os.path.join(PROJECT_ROOT, "data")
 SYNTH_ROOT = os.path.join(PROJECT_ROOT, "synth")
 
-# ---------------------------------------------------------------------------
-# Splits
-# ---------------------------------------------------------------------------
 TRAIN_ENVS = ["office", "hospital", "carwelding", "abandonedfactory"]
 TEST_ENVS = ["japanesealley"]
 DIFFICULTIES = ["Hard"]
 
-TRAIN_TRAJ_PER_ENV = 5          # first 5 trajectories of each env -> train (carwelding has only 3 + val)
-                                # last trajectory of each env      -> val
+# last trajectory of each env goes to val, up to 5 of the rest to train
+# (carwelding only has 3 + val)
+TRAIN_TRAJ_PER_ENV = 5
 
 SPLITS = {
     "train": {"stride": 8, "exposures": "random", "n_per_frame": 1},
-    "val":   {"stride": 8, "exposures": [0.5]},                  # checkpoint selection only
+    "val":   {"stride": 8, "exposures": [0.5]},  # only for picking checkpoints
     "test":  {"stride": 8, "exposures": [0.25, 0.5, 1.0]},
 }
 
-# ---------------------------------------------------------------------------
-# Randomization ranges
-# ---------------------------------------------------------------------------
-T_RANGE = (0.1, 1.0)            # exposure in frames (train)
-MIN_BLUR_PX = 6.0               # train only: raise T (up to T_RANGE[1]) until the blur
-                                # reaches this many px (99th pct displacement from
-                                # mid-exposure, so the streak is about twice as long)
-SHOT_RANGE = (1e-5, 1e-3)       # log-uniform
-READ_RANGE = (5e-4, 3e-3)       # log-uniform
-GAIN_RANGE = (1.0, 1.3)         # >1 lets highlights saturate
+# random ranges
+T_RANGE = (0.1, 1.0)  # exposure in frames (train)
+# train only: bump T (up to T_RANGE[1]) until 99th pct displacement from
+# mid-exposure is at least this many px. full streak is ~2x this
+MIN_BLUR_PX = 6.0
+SHOT_RANGE = (1e-5, 1e-3)  # log-uniform
+READ_RANGE = (5e-4, 3e-3)  # log-uniform
+GAIN_RANGE = (1.0, 1.3)  # >1 so highlights can saturate
 
-N_SUB = 64                      # sub-exposures
+N_SUB = 64  # sub-exposures
 DEPTH_MIN = 0.05
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 
-# ---------------------------------------------------------------------------
-# Splits
-# ---------------------------------------------------------------------------
 def list_trajectories(envs):
-    """All (env, diff, traj, seq_dir) on disk. Missing envs are skipped."""
+    """(env, diff, traj, seq_dir) for every trajectory on disk."""
     out = []
     for env in envs:
         for diff in DIFFICULTIES:
@@ -94,7 +72,7 @@ def list_trajectories(envs):
 
 
 def assign_splits():
-    """Train/val from TRAIN_ENVS (by trajectory), test = TEST_ENVS entirely."""
+    """train/val from TRAIN_ENVS by trajectory, test is all of TEST_ENVS."""
     splits = {"train": [], "val": [], "test": list_trajectories(TEST_ENVS)}
     groups = {}
     for item in list_trajectories(TRAIN_ENVS):
@@ -108,17 +86,15 @@ def assign_splits():
     return splits
 
 
-# ---------------------------------------------------------------------------
-# Motion along the true camera path
-# ---------------------------------------------------------------------------
+# motion along the true camera path
 def neighbor_relative_poses(T_opt, t):
-    """Poses of cameras t-1 and t+1 expressed in camera t's frame."""
+    """Poses of cameras t-1 and t+1 in camera t's frame."""
     inv_t = np.linalg.inv(T_opt[t])
     return inv_t @ T_opt[t - 1], inv_t @ T_opt[t + 1]
 
 
 def partial_pose(P, f):
-    """Fraction f (0..1) of the way from the identity to pose P."""
+    """Go fraction f (0..1) of the way from identity to P."""
     out = np.eye(4)
     out[:3, :3] = Rotation.from_rotvec(f * Rotation.from_matrix(P[:3, :3]).as_rotvec()).as_matrix()
     out[:3, 3] = f * P[:3, 3]
@@ -126,12 +102,12 @@ def partial_pose(P, f):
 
 
 def interpolated_pose(P_prev, P_next, tau):
-    """Camera pose at time tau (frames) relative to camera t, on the true path."""
+    """Pose at time tau (frames) relative to camera t."""
     return partial_pose(P_next, tau) if tau >= 0 else partial_pose(P_prev, -tau)
 
 
 def displacement_fields_traj(Z, P_prev, P_next, T, N):
-    """Per-pixel displacement at N instants in [-T/2, T/2]. Returns (N, H, W, 2)."""
+    """Per-pixel displacement at N times in [-T/2, T/2], shape (N, H, W, 2)."""
     X = backproject(Z, K)
     u, v_pix = pixel_grid()
     p = np.stack([u, v_pix], axis=-1)
@@ -141,24 +117,20 @@ def displacement_fields_traj(Z, P_prev, P_next, T, N):
     return d
 
 
-# ---------------------------------------------------------------------------
-# Randomization
-# ---------------------------------------------------------------------------
 def log_uniform(rng, lo, hi):
     return float(np.exp(rng.uniform(np.log(lo), np.log(hi))))
 
 
 def blur_at_T1(Z, P_prev, P_next):
-    """Blur size (px, 99th pct displacement from mid-exposure) if T were 1.0.
-    Blur grows about linearly with T, so the T needed for a target blur is target / this."""
-    d = displacement_fields_traj(Z, P_prev, P_next, 1.0, 2)      # tau = -0.5 and +0.5
+    """99th pct displacement (px) at T=1. Blur is ~linear in T, so T = target / this."""
+    d = displacement_fields_traj(Z, P_prev, P_next, 1.0, 2)  # tau = -0.5, +0.5
     return float(np.nanpercentile(np.linalg.norm(d, axis=-1), 99))
 
 
 def sample_params(rng, cfg, k, b1=None):
     if cfg["exposures"] == "random":
         T = float(rng.uniform(*T_RANGE))
-        if b1 is not None and b1 > 0:                             # minimum blur, train only
+        if b1 is not None and b1 > 0:  # min blur, train only
             T = min(max(T, MIN_BLUR_PX / b1), T_RANGE[1])
     else:
         T = float(cfg["exposures"][k])
@@ -172,11 +144,8 @@ def sample_seed(env, diff, traj, frame, k):
     return zlib.crc32(f"{env}/{diff}/{traj}/{frame}/{k}".encode())
 
 
-# ---------------------------------------------------------------------------
-# One sample
-# ---------------------------------------------------------------------------
 def make_sample(img, Z, P_prev, P_next, params, seed):
-    """Returns (blur sRGB (H,W,3), sharp sRGB (H,W,3), displacements)."""
+    """Returns blur, sharp (both sRGB, H x W x 3) and the displacements."""
     linear = srgb_to_linear(img) * params["gain"]
 
     d = displacement_fields_traj(Z, P_prev, P_next, params["T"], N_SUB)
@@ -189,7 +158,7 @@ def make_sample(img, Z, P_prev, P_next, params, seed):
     B_lin = saturate_and_noise(B_lin, np.random.default_rng(seed),
                                shot=params["shot"], read=params["read"])
     blur = linear_to_srgb(B_lin).transpose(1, 2, 0)
-    sharp = linear_to_srgb(np.clip(linear, 0.0, 1.0))      # same gain + saturation, no noise
+    sharp = linear_to_srgb(np.clip(linear, 0.0, 1.0))  # same gain/saturation, no noise
     return blur.astype(np.float32), sharp.astype(np.float32), d
 
 
@@ -202,9 +171,6 @@ def save_sample(out_dir, name, blur, sharp, meta):
     np.savez_compressed(f"{out_dir}/meta/{name}.npz", **meta)
 
 
-# ---------------------------------------------------------------------------
-# Main loop
-# ---------------------------------------------------------------------------
 INDEX_FIELDS = ["split", "env", "diff", "traj", "frame", "k", "blur", "sharp", "meta",
                 "T", "shot", "read", "gain", "extent_max", "extent_p95"]
 
@@ -249,7 +215,7 @@ def run_split(split, trajs):
 
                     ext = np.linalg.norm(d, axis=-1)
                     meta = dict(v=v_all[frame], omega=w_all[frame], P_prev=P_prev, P_next=P_next,
-                                depth=Z.astype(np.float16),   # clipped z-depth (m), so synth/ is self-contained
+                                depth=Z.astype(np.float16),  # clipped depth (m), keeps synth/ self-contained
                                 K=K,
                                 depth_path=os.path.relpath(depth_path, DATA_ROOT).replace("\\", "/"),
                                 seed=seed,

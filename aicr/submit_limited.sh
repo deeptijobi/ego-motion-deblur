@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Submit an EE5561 job without exceeding the project limit (2 jobs named ee5561, pending or running).
-# Waits for a free slot, then runs sbatch with the given args and prints the job id.
+# sbatch wrapper that respects the 2-job limit for ee5561 (pending + running).
+# Waits for a free slot unless --no-wait, prints the job id.
 #   aicr/submit_limited.sh [--no-wait] <sbatch args...>
 set -uo pipefail
 source "$(dirname "$0")/env.sh"

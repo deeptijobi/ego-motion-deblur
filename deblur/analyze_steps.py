@@ -1,15 +1,12 @@
 """
-Final-report analysis of the trained models (test split, GPU):
+Analysis of trained models on the test split (GPU):
+  --cost    params, FLOPs per 480x640 image (FlopCounterMode, grid_sample in the warp isn't
+            counted so look at the timing too), median time per image, peak GPU memory
+  --steps   unrolled runs: PSNR after every data step and denoiser step, plus the learned step sizes
+  --test-k  unrolled run with a different number of steps at test time
+            (fewer: first K' steps; more: step sizes repeat, alpha[k % K])
 
-  --cost   parameters, FLOPs per 480x640 image (torch FlopCounterMode: convs/matmuls of the
-           networks; the warp operator's grid_sample is not counted and is reported via time),
-           mean inference time per image and peak GPU memory.
-  --steps  for an unrolled run: PSNR of the estimate after every data step and every denoiser
-           step (x_0 = y ... x_K), with the learned step sizes.
-  --test-k the same unrolled run evaluated with a different number of steps at test time
-           (K' < K: first K' steps; K' > K: step sizes repeat cyclically, alpha_{k mod K}).
-
-Metrics as evaluation.py (8-bit, 32 px border). Writes outputs/final/{cost,steps,test_k}.csv.
+Same metrics as evaluation.py (8-bit, 32 px border). Writes outputs/final/{cost,steps,test_k}.csv.
   python analyze_steps.py --cost --runs nafnet nafnet_motion ours ours_K8 ...   (folders in runs/)
   python analyze_steps.py --steps --test-k 3 5 8 10 --runs ours
 """
@@ -53,7 +50,7 @@ def cost(runs, dl, device, n_time=100):
         with FlopCounterMode(display=False) as fc:
             run_model(model, name, batch, device, amp, cfg["amp_dtype"])
         flops = fc.get_total_flops()
-        for i, b in enumerate(dl):                       # warm-up
+        for i, b in enumerate(dl):  # warm-up
             run_model(model, name, b, device, amp, cfg["amp_dtype"])
             if i == 10:
                 break

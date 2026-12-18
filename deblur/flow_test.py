@@ -1,14 +1,9 @@
 """
-Step 3: flow test.
+Sanity check for the geometry: predict flow t -> t+1 from depth + poses + K and
+compare to TartanAir's GT flow. Median EPE should be well under 1 px, otherwise
+the pose / NED conversion / projection code is wrong.
 
-Predict the optical flow from frame t to t+1 using ONLY depth, poses and
-intrinsics, then compare with TartanAir's ground-truth flow.
-
-If this passes (median endpoint error well under 1 px), the pose handling,
-NED -> optical conversion and projection are all correct, and the same
-geometry can be trusted for the blur operator.
-
-Run:  python flow_test.py
+python flow_test.py
 """
 import os
 import numpy as np
@@ -16,9 +11,6 @@ import matplotlib.pyplot as plt
 
 from velocities import load_poses, ned_to_optical
 
-# ---------------------------------------------------------------------------
-# Paths
-# ---------------------------------------------------------------------------
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SEQ_DIR = os.path.join(PROJECT_ROOT, "data", "office", "Hard", "P000")
 POSE_FILE = f"{SEQ_DIR}/pose_left.txt"
@@ -37,9 +29,7 @@ def mask_path(t):
     return f"{SEQ_DIR}/flow/{t:06d}_{t + 1:06d}_mask.npy"
 
 
-# ---------------------------------------------------------------------------
-# Camera (tartanair_tools/data_type.md)
-# ---------------------------------------------------------------------------
+# intrinsics from tartanair_tools/data_type.md
 FX, FY, CX, CY = 320.0, 320.0, 320.0, 240.0
 H, W = 480, 640
 K = np.array([[FX, 0.0, CX],
@@ -49,61 +39,38 @@ DEPTH_CLAMP = 100.0
 
 
 def pixel_grid():
-    """
-    Returns u, v arrays of shape (H, W) with the integer pixel coordinates.
-    u = column index (x), v = row index (y).
-    """
+    """Pixel coords u (column), v (row), each (H, W)."""
     u, v = np.meshgrid(np.arange(W, dtype=np.float64),
                        np.arange(H, dtype=np.float64), indexing="xy")
     return u, v
 
 
 def backproject(Z, K):
-    """
-    Pixels -> 3D points in the camera frame.
-        X = Z * K^{-1} [u, v, 1]^T
-
-    Z : (H, W) depth.
-    Returns X : (H, W, 3).
-    """
+    """X = Z * K^-1 [u, v, 1]. Z is (H, W), returns (H, W, 3)."""
     u, v = pixel_grid()
-    p_h = np.stack([u, v, np.ones_like(u)], axis=-1)      # (H, W, 3) homogeneous pixels
-    rays = p_h @ np.linalg.inv(K).T                        # K^{-1} p for every pixel
+    p_h = np.stack([u, v, np.ones_like(u)], axis=-1)  # (H, W, 3)
+    rays = p_h @ np.linalg.inv(K).T
     return rays * Z[..., None]
 
 
 def transform_points(X, T_rel):
-    """
-    Express points from camera t's frame in camera t+1's frame.
-
-    T_rel = inv(T_t) @ T_{t+1}  (camera t+1 pose in camera t's frame)
-    X'    = R_rel^T (X - t_rel)
-
-    X : (H, W, 3). Returns X' : (H, W, 3).
-    """
+    """Points in camera t -> camera t+1. T_rel = inv(T_t) @ T_t+1, X' = R^T (X - t)."""
     R_rel = T_rel[:3, :3]
     t_rel = T_rel[:3, 3]
-    # R^T (X - t) for every point; row-vector form: (X - t) @ R
+    # row-vector form of R^T (X - t)
     return (X - t_rel) @ R_rel
 
 
 def project(X, K):
-    """
-    3D points -> pixels:  p = K X / z
-
-    X : (H, W, 3). Returns (u', v') as an (H, W, 2) array.
-    Watch for z <= 0 (points behind the camera): set those to NaN.
-    """
-    p = X @ K.T                                            # K X for every point
+    """p = K X / z, (H, W, 3) -> (H, W, 2). Points behind the camera become NaN."""
+    p = X @ K.T
     z = p[..., 2:3]
-    uv = p[..., :2] / np.where(z > 1e-6, z, np.nan)        # NaN where behind camera
+    uv = p[..., :2] / np.where(z > 1e-6, z, np.nan)
     return uv
 
 
 def predict_flow(t, T_opt):
-    """
-    Predicted flow from frame t to t+1, shape (H, W, 2), channels (du, dv).
-    """
+    """Flow t -> t+1, (H, W, 2) as (du, dv)."""
     Z = np.minimum(np.load(depth_path(t)), DEPTH_CLAMP)
 
     T_rel = np.linalg.inv(T_opt[t]) @ T_opt[t + 1]
@@ -124,8 +91,7 @@ def evaluate(t, T_opt, save_map=False):
         vals, counts = np.unique(mask, return_counts=True)
         print("mask values / pixel counts:", dict(zip(vals.tolist(), counts.tolist())))
 
-    # ASSUMPTION: valid pixels have mask == 0. Check the printed mask values:
-    # the valid value should cover most of the image.
+    # assuming mask == 0 means valid (should be most of the image, see the print above)
     valid = (mask == 0) & np.isfinite(flow_pred).all(axis=-1)
 
     epe = np.linalg.norm(flow_pred - flow_gt, axis=-1)

@@ -1,16 +1,17 @@
 """
+Extra metrics on the test predictions, on top of evaluation.py:
 
-  lpips       LPIPS (AlexNet, v0.1), perceptual distance, lower is better
-  ssim_rgb    SSIM as in evaluation.py: RGB, 7x7 uniform window (skimage default)
-  ssim_y      SSIM as usually reported in deblurring papers: luminance Y (BT.601),
-              11x11 Gaussian window, sigma 1.5, population covariance (Wang et al. 2004)
-  psnr_y      PSNR on the same Y channel
-  bias        mean(pred) - mean(gt): global brightness / normalization offset
-  hf_ratio    high-frequency energy of pred / of gt (Laplacian), <1 = over-smoothed
+  lpips       LPIPS (AlexNet, v0.1), lower is better
+  ssim_rgb    same SSIM as evaluation.py (RGB, 7x7 uniform window)
+  ssim_y      SSIM the way deblurring papers usually do it: Y (BT.601), 11x11 Gaussian,
+              sigma 1.5, population covariance (Wang et al. 2004)
+  psnr_y      PSNR on Y
+  bias        mean(pred) - mean(gt), brightness offset
+  hf_ratio    Laplacian energy of pred / gt, below 1 means over-smoothed
 
-Same 32 px border and 8-bit images as evaluation.py.
-  python metrics_extra.py --models nafnet nafnet_motion ours ...   (predictions in preds/<model>)
-Writes outputs/final/metrics_extra_test.csv and prints a table.
+32 px border, 8-bit images, same as evaluation.py.
+  python metrics_extra.py --models nafnet nafnet_motion ours ...   (reads preds/<model>)
+Writes outputs/final/metrics_extra_test.csv.
 """
 import argparse
 import csv
@@ -29,7 +30,7 @@ B = 32
 
 
 def parse_model(m):
-    """'name' -> predictions in preds/<name>; 'name=folder' -> predictions in that folder."""
+    """'name' reads preds/<name>, 'name=folder' reads that folder."""
     n, _, folder = m.partition("=")
     return n, os.path.abspath(folder) if folder else os.path.join(PROJECT_ROOT, "preds", n)
 
@@ -85,7 +86,7 @@ def main():
     for name, _ in models:
         s = [r for r in res if r["model"] == name]
         print(f"{name:20s}" + "".join(f"{np.mean([r[k] for r in s]):10.4f}" for k in keys))
-    # how well do the metrics agree across images? (Spearman, all models pooled)
+    # rank agreement between metrics, all models pooled
     from scipy.stats import spearmanr
     ps = [r["psnr"] for r in res]
     print("\nSpearman vs PSNR across all images and models:",

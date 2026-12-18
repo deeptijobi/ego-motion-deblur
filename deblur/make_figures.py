@@ -1,15 +1,15 @@
 """
-Figures of the final report, from the CSVs and predictions the other scripts write.
+Figures from the CSVs / predictions the other scripts write. Writes figs/*.pdf,
+skips a figure if its inputs are missing.
 
-  python make_figures.py [qual|robust|steps|freq|all]       (default: all)
+  python make_figures.py [qual|robust|steps|freq|all]   (default all)
 
-Inputs (relative to the project folder):
-  outputs/eval_test.csv            evaluation.py   (per-image PSNR / SSIM)
-  preds/<model>/...                train.py --predict
-  outputs/final/robust_test.csv    evaluate_robust.py --out ../outputs/final/robust_test.csv
-  outputs/final/steps_ours.csv     analyze_steps.py --steps --runs ours
-  outputs/final/more_test.csv      analyze_more.py
-Writes figs/*.pdf. A figure whose inputs are missing is skipped.
+Inputs:
+  outputs/eval_test.csv          evaluation.py
+  preds/<model>/...              train.py --predict
+  outputs/final/robust_test.csv  evaluate_robust.py --out ../outputs/final/robust_test.csv
+  outputs/final/steps_ours.csv   analyze_steps.py --steps --runs ours
+  outputs/final/more_test.csv    analyze_more.py
 """
 import glob
 import os
@@ -36,10 +36,9 @@ def evals():
 
 
 def qualitative():
-    """Main comparison (all 2M parameters). One row per exposure. The image is the one at the
-    MEDIAN of the per-image PSNR gap ours - nafnet_motion (a typical case, not a best case);
-    the crop is where the blurry input differs most from the sharp target, chosen without
-    looking at any model output. Numbers are whole-image PSNR."""
+    # one row per exposure. Image = median of the per-image gap ours - nafnet_motion so it's a
+    # typical case, not a cherry-picked one. Crop is chosen from blurry vs sharp only (no model
+    # outputs). Numbers under the crops are whole-image PSNR.
     d = evals()
     cols = [("Blurry", "blurry"), ("NAFNet", "nafnet"), ("NAFNet+motion", "nafnet_motion"),
             ("Ours", "ours"), ("Sharp", None)]
@@ -74,7 +73,6 @@ def qualitative():
 
 
 def robust():
-    """Test PSNR under perturbed metadata, ours vs nafnet_motion at width 16 and 32."""
     r = pd.read_csv(f"{FIN}/robust_test.csv")
     r["run"] = r.run.map(lambda s: os.path.basename(s.rstrip("/")))
     m = r.groupby(["run", "condition"]).psnr.mean().unstack(0)
@@ -103,7 +101,7 @@ def robust():
 
 
 def steps():
-    """PSNR of the estimate after every data (A) and denoiser (D) half-step, unrolled K = 5."""
+    # PSNR after each data (A) / denoiser (D) half-step, K=5
     s = pd.read_csv(f"{FIN}/steps_ours.csv")
     cols = [c for c in s.columns if c == "x0" or c.startswith(("data", "den"))]
     fig, ax = plt.subplots(figsize=(3.3, 2.0))
@@ -118,7 +116,6 @@ def steps():
 
 
 def freq():
-    """Share of the blurry input's error energy removed per radial frequency band."""
     d = pd.read_csv(f"{FIN}/more_test.csv")
     bands = [c for c in d.columns if c.startswith("band")]
     labels = ["0-.05", ".05-.1", ".1-.2", ".2-.35", ".35-.71"][:len(bands)]

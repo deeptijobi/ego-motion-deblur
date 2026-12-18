@@ -1,32 +1,16 @@
 """
-Step 6: our model. Physics blur operator A + unrolled deblurring network.
-Also builds the NAFNet baseline, so both models share one file.
+Blur operator A (torch) + unrolled deblurring network. The NAFNet baselines are built here too.
 
-Operator A (torch, batched, GPU):
-    A(x) = mean over N sub-exposures of warp(x, grid_n)
-    grid_n comes from (v, omega, Z, K, T), assuming constant velocity.
-    Simpler than the synthesis on purpose: N = 8 (not 64), constant velocity
-    (not the true trajectory), no noise.
+A(x) = mean of x warped to N = 8 sub-exposure poses, constant velocity, no noise.
 
-Unrolled network:
-    x_0 = y
-    for k = 1..K:
-        x = x - alpha_k * A^T(A(x) - y) / A^T(1)     data step (physics, SART-preconditioned)
-        x = D(x)                                     denoiser (NAFNet U-Net), shared weights
+Unrolled net, x_0 = y, K steps with one shared NAFNet D:
+    x = x - alpha_k * A^T(A(x) - y) / A^T(1)
+    x = D(x)
+Dividing by A^T(1) (SART-style) is needed because border padding piles up to ~40 at the
+edge pixels; without it the step blows up at the borders (NaN in fp16).
 
-    Dividing by the column sums A^T(1) matters: with border padding, every sample that
-    leaves the frame lands on the edge pixels, so A^T(1) reaches ~40 there. The plain
-    step x - alpha A^T(Ax - y) then blows up at the borders (x ~1e5 after 5 steps,
-    NaN under fp16). With the division (SART / Cimmino preconditioning, as in CT
-    reconstruction) the iteration is stable for 0 < alpha < 2.
-
-Shapes (B = batch, N = sub-exposures, h, w = crop size):
-    x, y      (B, 3, h, w)       linear light
-    Z         (B, h, w)          depth in metres, already clipped
-    v, omega  (B, 3)             per frame, optical frame
-    T         (B,)               exposure, fraction of the frame interval
-    K         (B, 3, 3)          intrinsics of the crop (see crop_K)
-    grids     (B, N, h, w, 2)    sampling coordinates for grid_sample
+Shapes: x, y (B, 3, h, w) linear; Z (B, h, w) depth in m; v, omega (B, 3); T (B,);
+K (B, 3, 3) crop intrinsics; grids (B, N, h, w, 2).
 
 Run:  python model.py     (operator vs blur.py, adjoint, forward/backward)
 """
@@ -45,16 +29,10 @@ from nafnet import NAFNet
 N_SUB = 8
 
 
-# ---------------------------------------------------------------------------
-# Geometry
-# ---------------------------------------------------------------------------
+# geometry
 def rodrigues(rotvec):
-    """
-    Axis-angle (B, 3) -> rotation matrices (B, 3, 3).
-        R = I + sin(theta) [k]_x + (1 - cos(theta)) [k]_x^2,   k = rotvec / theta
-    Same as scipy's Rotation.from_rotvec. theta = 0 gives the identity.
-    """
-    theta = rotvec.norm(dim=1, keepdim=True)                 # (B, 1)
+    """Axis-angle (B, 3) -> rotation matrices (B, 3, 3), same as scipy from_rotvec."""
+    theta = rotvec.norm(dim=1, keepdim=True)  # (B, 1)
     k = rotvec / theta.clamp_min(1e-12)
     kx, ky, kz = k.unbind(dim=1)
     zero = torch.zeros_like(kx)
@@ -68,10 +46,7 @@ def rodrigues(rotvec):
 
 
 def crop_K(K, x0, y0):
-    """
-    Intrinsics of a crop whose top-left corner is (x0, y0) in the full image:
-    same focal lengths, principal point shifted. K: (3, 3) or (B, 3, 3).
-    """
+    """Intrinsics of a crop with top-left corner (x0, y0)."""
     K = K.clone()
     K[..., 0, 2] -= x0
     K[..., 1, 2] -= y0
@@ -81,37 +56,28 @@ def crop_K(K, x0, y0):
 def displacement_grids(Z, v, omega, T, K, N=N_SUB):
     """
     Torch version of blur.displacement_fields + blur.to_sampling_grid.
-
-    For each sub-exposure time tau in [-T/2, T/2]:
-        pose  = (R = rodrigues(tau * omega), t = tau * v)     constant velocity
-        X'    = (X - t) @ R                                    as in flow_test.transform_points
-        d     = project(X') - p
-        grid  = normalised (p - d)                             backward warp
-    Points that end up behind the camera are sent outside the image (2.0).
-    Returns (B, N, h, w, 2), float32.
+    Points behind the camera get 2.0 (outside the image). Returns (B, N, h, w, 2) float32.
     """
     B, h, w = Z.shape
     dev, dt = Z.device, Z.dtype
 
-    # Pixel grid and back-projection, once
     vv, uu = torch.meshgrid(torch.arange(h, device=dev, dtype=dt),
                             torch.arange(w, device=dev, dtype=dt), indexing="ij")
-    p_h = torch.stack([uu, vv, torch.ones_like(uu)], dim=-1)                   # (h, w, 3)
+    p_h = torch.stack([uu, vv, torch.ones_like(uu)], dim=-1)  # (h, w, 3)
     rays = torch.einsum("bij,hwj->bhwi", torch.linalg.inv(K), p_h)
-    X = rays * Z[..., None]                                                     # (B, h, w, 3)
+    X = rays * Z[..., None]  # (B, h, w, 3)
 
-    # Sub-exposure poses
-    taus = torch.linspace(-0.5, 0.5, N, device=dev, dtype=dt)[None] * T[:, None]   # (B, N)
+    taus = torch.linspace(-0.5, 0.5, N, device=dev, dtype=dt)[None] * T[:, None]  # (B, N)
     R = rodrigues((taus[..., None] * omega[:, None]).reshape(-1, 3)).reshape(B, N, 3, 3)
-    t = taus[..., None] * v[:, None]                                                # (B, N, 3)
+    t = taus[..., None] * v[:, None]  # (B, N, 3)
 
-    # Transform and project
+    # same convention as flow_test.transform_points
     Xt = torch.einsum("bnhwi,bnij->bnhwj", X[:, None] - t[:, :, None, None], R)
     q = torch.einsum("bij,bnhwj->bnhwi", K, Xt)
     z = q[..., 2:3]
     uv = q[..., :2] / torch.where(z > 1e-6, z, torch.full_like(z, float("nan")))
 
-    # Backward-warp sampling grid, normalised for align_corners=True
+    # backward warp, normalised for align_corners=True
     p = p_h[..., :2]
     src = p - (uv - p)
     grid = torch.stack([2 * src[..., 0] / (w - 1) - 1,
@@ -119,14 +85,9 @@ def displacement_grids(Z, v, omega, T, K, N=N_SUB):
     return torch.nan_to_num(grid, nan=2.0).float()
 
 
-# ---------------------------------------------------------------------------
-# Operator A and its adjoint
-# ---------------------------------------------------------------------------
+# operator A and its adjoint
 def apply_A(x, grids):
-    """
-    Warp x with each of the N grids and average.
-    Same grid_sample settings as blur.blur_linear.
-    """
+    """Warp x with each grid and average (same grid_sample settings as blur.blur_linear)."""
     B, N, h, w, _ = grids.shape
     C = x.shape[1]
     xb = x[:, None].expand(B, N, C, h, w).reshape(B * N, C, h, w)
@@ -136,10 +97,7 @@ def apply_A(x, grids):
 
 
 def apply_AT(y, grids):
-    """
-    A^T y, from autograd: the gradient of <A(z), y> with respect to z is A^T y.
-    No graph is kept; AdjointFn supplies the backward pass.
-    """
+    """A^T y via autograd: grad of <A(z), y> wrt z."""
     with torch.enable_grad():
         z = torch.zeros_like(y, requires_grad=True)
         (g,) = torch.autograd.grad(apply_A(z, grids), z, grad_outputs=y)
@@ -147,11 +105,7 @@ def apply_AT(y, grids):
 
 
 class AdjointFn(torch.autograd.Function):
-    """
-    A^T with an explicit backward pass. A^T is linear and the grids are fixed,
-    so backpropagating through A^T is just A. Training never needs a second
-    derivative through grid_sample.
-    """
+    """A^T with backward = A, so we never need a second derivative through grid_sample."""
 
     @staticmethod
     def forward(ctx, y, grids):
@@ -166,17 +120,15 @@ class AdjointFn(torch.autograd.Function):
 
 class BlurOperator:
     """
-    Builds the grids (and the column sums A^T(1)) for one batch once; A and AT reuse
-    them in every unrolled step.
-    Always runs in fp32: under mixed precision the denoiser output is fp16, and
-    fp16 sampling coordinates are not accurate enough (they produced NaNs in testing).
+    Grids and A^T(1) for one batch, reused in every unrolled step.
+    Kept in fp32: fp16 sampling coordinates gave NaNs.
     """
 
     def __init__(self, Z, v, omega, T, K, N=N_SUB):
         with torch.no_grad():
             self.grids = displacement_grids(Z.float(), v.float(), omega.float(),
                                             T.float(), K.float(), N)
-            # column sums A^T(1), the SART preconditioner; ~1 inside, large at the borders
+            # ~1 inside, large at the borders
             ones = torch.ones(Z.shape[0], 1, *Z.shape[1:], device=Z.device)
             self.colsum = apply_AT(ones, self.grids).clamp_min(1e-3)
 
@@ -187,30 +139,26 @@ class BlurOperator:
         return AdjointFn.apply(y.float(), self.grids)
 
 
-# ---------------------------------------------------------------------------
-# Unrolled network
-# ---------------------------------------------------------------------------
+# unrolled network
 NAFNET_2M = dict(img_channel=3, width=16, middle_blk_num=2,
-                 enc_blk_nums=[1, 1, 2, 4], dec_blk_nums=[1, 1, 1, 1])   # 1.99M params
+                 enc_blk_nums=[1, 1, 2, 4], dec_blk_nums=[1, 1, 1, 1])  # 1.99M params
 
 
 def nafnet_cfg(width=16):
-    """NAFNET_2M at another width (16 -> 1.99M, 32 -> 7.9M, 64 -> ~31M params)."""
+    """width 16 -> 1.99M, 32 -> 7.9M, 64 -> ~31M params."""
     return dict(NAFNET_2M, width=width)
 
 
 class UnrolledDeblur(nn.Module):
     """
-    n_steps data + denoiser steps with one shared NAFNet.
-    Step sizes alpha_k = softplus(alpha_raw_k) are learned and stay positive.
-    With the SART preconditioning the data step is stable for 0 < alpha < 2,
-    so alpha = 1 is a safe start.
+    n_steps data + denoiser steps, one shared NAFNet.
+    alpha_k = softplus(alpha_raw_k); data step is stable for 0 < alpha < 2 so start at 1.
     """
 
     def __init__(self, n_steps=5, alpha_init=1.0, use_checkpoint=True, width=16):
         super().__init__()
         self.denoiser = NAFNet(**nafnet_cfg(width))
-        alpha_raw = math.log(math.expm1(alpha_init))            # inverse softplus
+        alpha_raw = math.log(math.expm1(alpha_init))  # inverse softplus
         self.alpha_raw = nn.Parameter(torch.full((n_steps,), alpha_raw))
         self.n_steps = n_steps
         self.use_checkpoint = use_checkpoint
@@ -224,45 +172,39 @@ class UnrolledDeblur(nn.Module):
         return self.denoiser(x)
 
     def forward(self, y, op):
-        """y: blurry image in linear light; op: BlurOperator for this batch."""
+        """y: blurry image, linear light. op: BlurOperator for this batch."""
         x = y
         for k in range(self.n_steps):
             if self.use_checkpoint and self.training:
-                # recompute this step in the backward pass instead of storing it:
-                # memory of about one step instead of n_steps
+                # saves memory: only about one step is stored
                 x = checkpoint(self.step, x, y, op, k, use_reentrant=False)
             else:
                 x = self.step(x, y, op, k)
         return x
 
 
-MOTION_SCALE = 16.0     # px; motion-field channels are divided by this
+MOTION_SCALE = 16.0  # px
 
 
 def motion_field(Z, v, omega, T, K):
     """
-    Per-pixel displacement (px) at the start and the end of the exposure, from the same
-    geometry as A (constant velocity): (B, 4, h, w) = (du, dv) at tau = -T/2 and +T/2,
-    divided by MOTION_SCALE. This is "physics as input" for the nafnet_motion baseline.
-    Pixels whose point leaves the camera get 0.
+    (du, dv) at tau = -T/2 and +T/2, as (B, 4, h, w) divided by MOTION_SCALE.
+    Input for nafnet_motion. Pixels that leave the camera get 0.
     """
     B, h, w = Z.shape
     grids = displacement_grids(Z.float(), v.float(), omega.float(), T.float(), K.float(), N=2)
     src = torch.stack([(grids[..., 0] + 1) * (w - 1) / 2,
-                       (grids[..., 1] + 1) * (h - 1) / 2], dim=-1)          # (B, 2, h, w, 2)
+                       (grids[..., 1] + 1) * (h - 1) / 2], dim=-1)  # (B, 2, h, w, 2)
     vv, uu = torch.meshgrid(torch.arange(h, device=Z.device, dtype=torch.float32),
                             torch.arange(w, device=Z.device, dtype=torch.float32), indexing="ij")
-    disp = torch.stack([uu, vv], dim=-1) - src                              # p - src = displacement
-    invalid = (grids == 2.0).all(-1, keepdim=True)                         # nan_to_num marker
+    disp = torch.stack([uu, vv], dim=-1) - src
+    invalid = (grids == 2.0).all(-1, keepdim=True)  # marker from nan_to_num
     disp = torch.where(invalid, torch.zeros_like(disp), disp)
     return (disp.permute(0, 1, 4, 2, 3).reshape(B, 4, h, w) / MOTION_SCALE).float()
 
 
 class NAFNetMotion(NAFNet):
-    """
-    NAFNet that also sees the motion field: the first conv takes 3 + 4 channels,
-    the global residual still adds the image only. Same body as the baseline.
-    """
+    """NAFNet with the motion field as 4 extra input channels; residual adds the image only."""
 
     def __init__(self, width=16, motion_channels=4):
         super().__init__(**nafnet_cfg(width))
@@ -285,12 +227,7 @@ class NAFNetMotion(NAFNet):
 
 
 class UnrolledDeblurMotion(UnrolledDeblur):
-    """
-    Hybrid: the unrolled network of UnrolledDeblur, but the shared denoiser
-    is a NAFNetMotion that also sees the motion field in every step, i.e. the explicit
-    operator *and* physics as input. The motion field is computed once per batch from the
-    same geometry as the operator and attached to it as op.motion.
-    """
+    """Unrolled net whose denoiser is a NAFNetMotion. Needs op.motion set per batch."""
 
     def __init__(self, n_steps=5, alpha_init=1.0, use_checkpoint=True, width=16):
         super().__init__(n_steps, alpha_init, use_checkpoint, width)
@@ -306,10 +243,7 @@ MODELS = ("ours", "nafnet", "nafnet_motion", "ours_motion")
 
 
 def build_model(name, width=16, n_steps=5):
-    """'ours'          -> unrolled network, called as model(y, op)    (y in linear light)
-    'nafnet'        -> image-only baseline, called as model(y)        (sRGB)
-    'nafnet_motion' -> baseline + motion field, model(y, motion)      (sRGB)
-    Defaults reproduce the intermediate-report models (width 16, 5 steps)."""
+    """ours / ours_motion: model(y, op), y linear. nafnet: model(y), nafnet_motion: model(y, motion), sRGB."""
     if name == "ours":
         return UnrolledDeblur(n_steps=n_steps, width=width)
     if name == "nafnet":
@@ -321,11 +255,9 @@ def build_model(name, width=16, n_steps=5):
     raise ValueError(f"unknown model {name!r}")
 
 
-# ---------------------------------------------------------------------------
-# Checks
-# ---------------------------------------------------------------------------
+# checks
 def test_adjoint(op, shape):
-    """<A u, w> must equal <u, A^T w>."""
+    """<A u, w> should equal <u, A^T w>."""
     u = torch.randn(shape, device=op.grids.device)
     w = torch.randn(shape, device=op.grids.device)
     lhs = (op.A(u) * w).sum().item()
@@ -336,11 +268,7 @@ def test_adjoint(op, shape):
 
 
 def test_against_blur_py(meta_path, sharp_path, device):
-    """
-    Torch A must match blur.py's NumPy version on a real sample (N = 8, no noise).
-    Also checks crop_K: A on a crop with the crop's K must equal the same crop of
-    the full-frame result, away from the crop borders.
-    """
+    """Compare torch A with blur.py on a real sample, and check crop_K on a crop."""
     import blur
 
     m = np.load(meta_path)
@@ -348,11 +276,10 @@ def test_against_blur_py(meta_path, sharp_path, device):
     v, omega, T = m["v"], m["omega"], float(m["T"])
     x_np = blur.srgb_to_linear(blur.load_rgb(sharp_path)).transpose(2, 0, 1).astype(np.float32)
 
-    # NumPy reference (float64 geometry)
+    # numpy reference, float64 geometry
     grids_np = blur.to_sampling_grid(blur.displacement_fields(Z, v, omega, T, N_SUB))
     ref = blur.blur_linear(torch.from_numpy(x_np.copy()), grids_np).numpy()
 
-    # Torch, full frame
     t = lambda a: torch.as_tensor(np.asarray(a), dtype=torch.float32, device=device)[None]
     x = t(x_np)
     op = BlurOperator(t(Z), t(v), t(omega), t(T), t(m["K"]), N_SUB)
@@ -361,8 +288,8 @@ def test_against_blur_py(meta_path, sharp_path, device):
     print(f"blur.py:   full frame max difference {err:.1e}   (blur up to {float(m['extent_max']):.1f} px)")
     assert err < 1e-4, "torch A does not match blur.py"
 
-    # Torch, 256 x 256 crop with its own K
-    x0, y0, c, margin = 200, 120, 256, 64       # margin must exceed the blur size
+    # 256x256 crop with its own K
+    x0, y0, c, margin = 200, 120, 256, 64  # margin has to be bigger than the blur
     Kc = crop_K(t(m["K"]), x0, y0)
     op_c = BlurOperator(t(Z[y0:y0 + c, x0:x0 + c]), t(v), t(omega), t(T), Kc, N_SUB)
     out_c = op_c.A(x[..., y0:y0 + c, x0:x0 + c])
@@ -377,16 +304,15 @@ if __name__ == "__main__":
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     SYNTH_ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "synth")
 
-    # 1. Operator against blur.py, on the first val sample
+    # operator vs blur.py on the first val sample
     with open(os.path.join(SYNTH_ROOT, "val", "index.csv"), newline="") as fh:
         row = next(csv.DictReader(fh))
     op = test_against_blur_py(os.path.join(SYNTH_ROOT, row["meta"]),
                               os.path.join(SYNTH_ROOT, row["sharp"]), device)
 
-    # 2. Adjoint, on the same real operator
     test_adjoint(op, (1, 3, 480, 640))
 
-    # 3. Both models: size, forward and backward on a 256 x 256 batch
+    # all models: forward + backward on a 256x256 batch
     B, h = 2, 256
     op_Z = torch.full((B, h, h), 3.0, device=device)
     op_v = torch.tensor([[0.1, 0.0, 0.05], [0.0, 0.05, 0.1]], device=device)
@@ -399,7 +325,7 @@ if __name__ == "__main__":
     for name in MODELS:
         model = build_model(name).to(device).train()
         y = torch.rand(B, 3, h, h, device=device)
-        op.motion = motion                                  # used by the hybrid only
+        op.motion = motion  # only the hybrid uses it
         out = (model(y, op) if name in ("ours", "ours_motion") else
                model(y, motion) if name == "nafnet_motion" else model(y))
         out.mean().backward()

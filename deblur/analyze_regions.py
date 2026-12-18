@@ -1,15 +1,11 @@
 """
-Final-report error analysis (test split).
+Error analysis on the test split:
+  - PSNR on edge (top 20% Sobel gradient of sharp luminance) vs flat (bottom 50%) pixels,
+    to see where each model gains and why PSNR moves while SSIM barely does
+  - mean PSNR per quintile of extent_p95
 
-1. Edge vs. flat regions: pixels of the sharp target are split by gradient magnitude
-   (Sobel on luminance): "edge" = top 20 %, "flat" = bottom 50 %, per image.
-   PSNR is computed on each region separately, to see where each model gains
-   (and why PSNR moves while SSIM hardly does).
-2. Blur-strength bins: mean PSNR per quintile of extent_p95 (from the eval CSV rows).
-
-Run:  python analyze_regions.py --models nafnet nafnet_motion ours ...   (predictions in preds/<model>)
-Writes outputs/final/regions_test.csv (one row per image and model) and prints tables.
-Same 32 px border and 8-bit predictions as evaluation.py.
+  python analyze_regions.py --models nafnet nafnet_motion ours ...   (predictions in preds/<model>)
+Writes outputs/final/regions_test.csv. Uses the same 32 px border / 8-bit preds as evaluation.py.
 """
 import argparse
 import csv
@@ -27,7 +23,7 @@ EDGE_Q, FLAT_Q = 0.80, 0.50
 
 
 def parse_model(m):
-    """'name' -> predictions in preds/<name>; 'name=folder' -> predictions in that folder."""
+    # 'name' -> preds/<name>, 'name=folder' -> folder
     n, _, folder = m.partition("=")
     return n, os.path.abspath(folder) if folder else os.path.join(PROJECT_ROOT, "preds", n)
 

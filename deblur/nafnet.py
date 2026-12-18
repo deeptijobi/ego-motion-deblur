@@ -1,13 +1,9 @@
 """
-NAFNet (Chen et al., ECCV 2022, "Simple Baselines for Image Restoration"),
-standalone copy of basicsr/models/archs/NAFNet_arch.py from
+NAFNet (Chen et al., ECCV 2022), copied from basicsr/models/archs/NAFNet_arch.py in
 https://github.com/megvii-research/NAFNet (MIT License).
 
-Changes from the original:
-  - no basicsr imports
-  - LayerNorm2d written with plain autograd (the original custom Function uses
-    ctx.saved_variables, which recent PyTorch versions removed); same maths
-  - NAFNetLocal (test-time local conversion) removed
+Changed: no basicsr imports, LayerNorm2d uses plain autograd (the original Function
+uses ctx.saved_variables, gone in recent PyTorch), NAFNetLocal removed.
 """
 
 import torch
@@ -44,7 +40,7 @@ class NAFBlock(nn.Module):
         self.conv2 = nn.Conv2d(in_channels=dw_channel, out_channels=dw_channel, kernel_size=3, padding=1, stride=1, groups=dw_channel,
                                bias=True)
         self.conv3 = nn.Conv2d(in_channels=dw_channel // 2, out_channels=c, kernel_size=1, padding=0, stride=1, groups=1, bias=True)
-        
+
         # Simplified Channel Attention
         self.sca = nn.Sequential(
             nn.AdaptiveAvgPool2d(1),
@@ -52,7 +48,6 @@ class NAFBlock(nn.Module):
                       groups=1, bias=True),
         )
 
-        # SimpleGate
         self.sg = SimpleGate()
 
         ffn_channel = FFN_Expand * c

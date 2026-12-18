@@ -1,6 +1,6 @@
 """
-Make the shareable weight files: copy runs/<run>/best.pt without the optimizer and
-GradScaler state (only what train.load_run needs: model, cfg, name, it, best, run).
+Strip optimizer / GradScaler state from runs/<run>/best.pt so the weights are small enough to share.
+Keeps only what train.load_run needs.
 
   python tools/export_weights.py <src_runs_dir> <dst_runs_dir> [run ...]
 """

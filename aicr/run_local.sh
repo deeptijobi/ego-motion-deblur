@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Local counterpart of parallel.sbatch: every line of a plan runs as its own process on this
-# machine's GPU, all at once. Logs: outputs/logs/local_<plan>_<n>.log
+# local version of parallel.sbatch: runs every plan line at once on this machine's GPU.
+# logs go to outputs/logs/local_<plan>_<n>.log
 #   aicr/run_local.sh aicr/plans/03_ablation_local.txt
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)

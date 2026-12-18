@@ -14,10 +14,10 @@ set -euo pipefail
 HOST=aicr
 R=/scratch/jiabenchen_umass/yz/ee5561
 NAME=ee5561
-TAG=ee5561-shell                       # Slurm comment that marks the interactive job
+TAG=ee5561-shell  # Slurm comment that marks the interactive job
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 
-login() {   # ssh's exit status is kept; the shared account's banner line is dropped
+login() {  # keep ssh's exit status, drop the shared account's banner line
     ssh -o BatchMode=yes "$HOST" "$@" 2>&1 | { grep -v '^\[留言' || true; }
     return "${PIPESTATUS[0]}"
 }
@@ -47,8 +47,8 @@ run)
     id=$(need_id); shift
     login "srun --jobid=$id --overlap bash -c 'cd $R && $*'" ;;
 push)
-    # tar through srun (rsync's protocol hangs over srun's stdio); x -m: files get the current
-    # mtime, which keeps them safe from the scratch purge (same as rsync --no-t)
+    # tar over srun because rsync hangs on srun's stdio. -m gives fresh mtimes so the
+    # scratch purge leaves the files alone
     id=$(need_id)
     tar czf - -C "$REPO" --exclude=./data --exclude=./data_zips --exclude=./synth --exclude=./runs \
         --exclude=./preds --exclude=./outputs --exclude=__pycache__ . \

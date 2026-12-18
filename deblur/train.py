@@ -1,21 +1,15 @@
 """
-Train ours or NAFNet on synth/, then write test predictions.
+Train a model on synth/ and write test predictions.
 
-  python train.py --model ours --quick      # few-minute sanity run: fits in memory? loss drops?
-  python train.py --model ours              # full run (resumes from runs/ours/last.pt if present)
-  python train.py --model ours --predict    # best checkpoint -> preds/ours/<split>/...
+  python train.py --model ours --quick      # short sanity run
+  python train.py --model ours              # full run, resumes from last.pt
+  python train.py --model ours --predict    # best.pt -> preds/ours/<split>/...
 
-Experiment options:
-  --width 32 --steps 3 --seed 1     model width, unrolled steps (ours), seed
-  --run NAME                        run / prediction folder name (default: built from the options)
-  --bf16                            bfloat16 autocast instead of fp16 + GradScaler (B200 / RTX PRO 6000)
-  --preload                         decode the whole split into RAM once (fast GPUs wait on PNG decoding)
-  --batch, --iters, --workers, --time-limit
+Other options: --width --steps --seed --run --bf16 --preload --batch --iters --workers --time-limit
+--bf16 skips the GradScaler (B200 / RTX PRO 6000). --preload keeps the split in RAM since
+PNG decoding was the bottleneck on fast GPUs.
 
-Outputs:
-  runs/<model>/best.pt, last.pt, log.csv
-  preds/<model>/<index "blur" path>        
-  preds/blurry/<index "blur" path>         (the input itself, as the no-processing reference)
+Writes runs/<run>/{best.pt,last.pt,log.csv}, preds/<run>/... and preds/blurry/... (the input).
 """
 
 import argparse
@@ -38,49 +32,41 @@ SYNTH_ROOT = os.path.join(PROJECT_ROOT, "synth")
 RUNS_ROOT = os.path.join(PROJECT_ROOT, "runs")
 PREDS_ROOT = os.path.join(PROJECT_ROOT, "preds")
 
-# ---------------------------------------------------------------------------
-# Settings
-# ---------------------------------------------------------------------------
 CFG = dict(
     crop=256,
-    margin=32,          # crops stay this far from the image border (border-padding band)
+    margin=32,  # keep crops away from the border-padding band
     batch=4,
     lr=1e-3, betas=(0.9, 0.9), weight_decay=0.0,
-    lr_min=1e-7,        # cosine schedule end
-    iters=30000,        # set from the s/it the --quick run reports
+    lr_min=1e-7,  # end of cosine
+    iters=30000,
     log_every=100,
     val_every=2000,
-    max_val=None,       # None = whole val split
-    val_border=32,      # PSNR ignores this many px at each border
-    time_limit_h=10,    # stops cleanly before this and saves last.pt
-    num_workers=2,      # Windows: set 0 if the DataLoader errors
-    amp=True,           # mixed precision (CUDA only)
-    amp_dtype="fp16",   # "bf16": no GradScaler needed
-    width=16,           # NAFNet width (denoiser and baselines)
-    n_steps=5,          # unrolled steps (ours)
+    max_val=None,  # None = whole val split
+    val_border=32,  # px ignored by PSNR at each side
+    time_limit_h=10,
+    num_workers=2,  # 0 on windows if the DataLoader breaks
+    amp=True,  # cuda only
+    amp_dtype="fp16",
+    width=16,
+    n_steps=5,  # unrolled steps
     preload=False,
     grad_clip=1.0,
     seed=0,
-    meta_noise=False,   # final report: train with perturbed v / omega / depth (augment_meta)
+    meta_noise=False,  # see augment_meta
 )
 QUICK = dict(iters=300, log_every=20, val_every=100, max_val=20)
 
 
-# ---------------------------------------------------------------------------
-# Colour (torch versions of blur.py's)
-# ---------------------------------------------------------------------------
+# torch versions of the blur.py colour functions
 def srgb_to_linear_t(x):
     return torch.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
 
 
 def linear_to_srgb_t(x):
-    x = x.clamp(1e-8, 1.0)            # pow on negatives would give NaN gradients
+    x = x.clamp(1e-8, 1.0)  # pow on negatives would give NaN gradients
     return torch.where(x <= 0.0031308, 12.92 * x, 1.055 * x ** (1 / 2.4) - 0.055)
 
 
-# ---------------------------------------------------------------------------
-# Data
-# ---------------------------------------------------------------------------
 def load_png(path):
     """PNG -> float32 tensor (3, H, W) in [0, 1]."""
     a = np.asarray(Image.open(path).convert("RGB"), dtype=np.float32) / 255.0
@@ -88,17 +74,10 @@ def load_png(path):
 
 
 class SynthDataset(Dataset):
-    """Rows of synth/<split>/index.csv.
-
-    Returns a dict:
-      blur, sharp  (3, h, w) sRGB in [0, 1]
-      depth        (h, w)
-      v, omega     (3,)
-      T            scalar
-      K            (3, 3) intrinsics of THIS crop
-      idx          row index (to find the output path in predict)
-    train: random crop, top-left at least `margin` from the border.
-    eval:  full frame. No flips: a flip would also need v, omega and K mirrored.
+    """
+    synth/<split>/index.csv. Items: blur, sharp (3, h, w) sRGB; depth (h, w); v, omega (3,);
+    T; K of the crop; idx. Train gives random crops, eval full frames.
+    No flips since v, omega and K would have to be mirrored too.
     """
 
     def __init__(self, split, train, crop=256, margin=32, max_items=None, preload=False):
@@ -108,8 +87,7 @@ class SynthDataset(Dataset):
         if max_items:
             self.rows = self.rows[:max_items]
         self.train, self.crop, self.margin = train, crop, margin
-        # preload: uint8 images + fp16 depth in RAM (~2.4 MB per sample); DataLoader
-        # workers are forked afterwards and share it copy-on-write.
+        # ~2.4 MB per sample; forked workers share it copy-on-write
         self.cache = [self._read(i) for i in range(len(self.rows))] if preload else None
 
     def __len__(self):
@@ -149,16 +127,11 @@ class SynthDataset(Dataset):
 
 
 def worker_seed(worker_id):
-    """Different random crops in every DataLoader worker."""
     np.random.seed((torch.initial_seed() + worker_id) % 2**32)
 
 
-# ---------------------------------------------------------------------------
-# Forward pass shared by train / val / predict
-# ---------------------------------------------------------------------------
 def run_model(model, name, batch, device, amp, amp_dtype="fp16"):
-    """Returns the prediction in sRGB, (B, 3, h, w), float32.
-    `name` is the model type (ours / nafnet / nafnet_motion)."""
+    """Prediction in sRGB, (B, 3, h, w) float32."""
     blur = batch["blur"].to(device, non_blocking=True)
     dtype = torch.bfloat16 if amp_dtype == "bf16" else torch.float16
     with torch.autocast(device.type, dtype=dtype, enabled=amp):
@@ -169,10 +142,10 @@ def run_model(model, name, batch, device, amp, amp_dtype="fp16"):
                                       batch["K"].to(device))
             out = model(blur, motion)
         elif name in ("ours", "ours_motion"):
-            with torch.autocast(device.type, enabled=False):     # geometry in fp32
+            with torch.autocast(device.type, enabled=False):  # geometry in fp32
                 geo = [batch[k].to(device) for k in ("depth", "v", "omega", "T", "K")]
                 op = BlurOperator(*geo)
-                if name == "ours_motion":                         # hybrid: denoiser also sees motion
+                if name == "ours_motion":
                     op.motion = motion_field(*geo)
             y_lin = srgb_to_linear_t(blur)
             out = linear_to_srgb_t(model(y_lin, op).float())
@@ -182,7 +155,7 @@ def run_model(model, name, batch, device, amp, amp_dtype="fp16"):
 
 
 def psnr(pred, target, border):
-    """Mean of per-image PSNRs, ignoring `border` px on each side."""
+    """Mean per-image PSNR, without `border` px on each side."""
     if border:
         pred = pred[..., border:-border, border:-border]
         target = target[..., border:-border, border:-border]
@@ -206,9 +179,6 @@ def validate(model, name, loader, device, cfg):
     return p_model / n, p_blur / n
 
 
-# ---------------------------------------------------------------------------
-# Training
-# ---------------------------------------------------------------------------
 def cosine_lr(it, cfg):
     t = min(it / cfg["iters"], 1.0)
     return cfg["lr_min"] + 0.5 * (cfg["lr"] - cfg["lr_min"]) * (1 + math.cos(math.pi * t))
@@ -216,14 +186,10 @@ def cosine_lr(it, cfg):
 
 def augment_meta(batch):
     """
-    Metadata augmentation for training (cfg meta_noise): each sample keeps the exact
-    simulator metadata with probability 1/2; otherwise it gets, independently,
-      motion scale  v, omega *= s,   log s ~ U(-log 1.25, log 1.25)   (IMU / exposure-time gain)
-      motion noise  v += sigma*|v|*g, omega likewise, sigma ~ U(0, 0.2)
-      depth scale   depth *= s,      log s ~ U(-log 1.5, log 1.5)     (metric-scale error)
-      depth noise   depth *= exp(0.1*g) per pixel
-    The test-time conditions of evaluate_robust.py go beyond these ranges (motion noise 0.5,
-    depth scale 0.5 / 2), so those are out-of-distribution for the augmented model too.
+    Perturb v, omega, depth for half the samples (meta_noise):
+      v, omega scaled by s, log s ~ U(-log 1.25, log 1.25), plus noise sigma*|v|, sigma ~ U(0, 0.2)
+      depth scaled by s, log s ~ U(-log 1.5, log 1.5), times exp(0.1*g) per pixel
+    evaluate_robust.py tests outside these ranges.
     """
     v, w, Z = batch["v"].clone(), batch["omega"].clone(), batch["depth"].clone()
     B = v.shape[0]
@@ -239,7 +205,7 @@ def augment_meta(batch):
 
 
 def run_name(name, cfg):
-    """Default run folder: the model name, plus every option that differs from CFG."""
+    """Model name plus every option that differs from CFG."""
     parts = [name]
     if cfg["width"] != CFG["width"]:
         parts.append(f"w{cfg['width']}")
@@ -282,7 +248,6 @@ def train(name, quick, cfg, run):
                             weight_decay=cfg["weight_decay"])
     scaler = torch.amp.GradScaler(device.type, enabled=use_scaler)
 
-    # Resume
     it, best = 0, -float("inf")
     last_path, best_path = os.path.join(run_dir, "last.pt"), os.path.join(run_dir, "best.pt")
     if os.path.exists(last_path):
@@ -370,10 +335,10 @@ def train(name, quick, cfg, run):
 
 @torch.no_grad()
 def load_run(run, device):
-    """best.pt of runs/<run> -> (model in eval mode, model type, cfg, checkpoint)."""
+    """Returns (model, name, cfg, checkpoint) from runs/<run>/best.pt."""
     ck_path = os.path.join(RUNS_ROOT, run, "best.pt")
     ck = torch.load(ck_path, map_location=device, weights_only=False)
-    cfg = dict(CFG, **ck["cfg"])            # checkpoints from before the options -> defaults
+    cfg = dict(CFG, **ck["cfg"])  # older checkpoints miss some keys
     name = ck["name"]
     model = build_model(name, cfg["width"], cfg["n_steps"]).to(device)
     model.load_state_dict(ck["model"])
@@ -398,7 +363,7 @@ def predict(run, split="test"):
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         Image.fromarray(out8).save(dst)
 
-        ref = os.path.join(PREDS_ROOT, "blurry", row["blur"])          # input, for reference
+        ref = os.path.join(PREDS_ROOT, "blurry", row["blur"])
         if not os.path.exists(ref):
             os.makedirs(os.path.dirname(ref), exist_ok=True)
             shutil.copyfile(os.path.join(SYNTH_ROOT, row["blur"]), ref)

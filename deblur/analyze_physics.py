@@ -1,13 +1,10 @@
 """
-Final-report "why" experiments (test split, inference only):
-
-  --rl-robust   Richardson-Lucy (10 it., no learning) with the same perturbed metadata as
-                evaluate_robust.py. If RL shows the same asymmetry as ours (over-estimated
-                motion hurts much more than under-estimated), the fragility comes from the
-                physics of deconvolution, not from the network.
-  --op-n        ours evaluated with a different number of sub-exposures N in the operator at
-                test time (trained with N = 8; the data were synthesized with N = 64 along the
-                true trajectory): how much does the operator's discretization matter?
+Inference-only checks on the test split:
+  --rl-robust  Richardson-Lucy (10 iters) with the same perturbed metadata as evaluate_robust.py.
+               If RL has the same asymmetry as ours (over-estimated motion hurts much more than
+               under-estimated), it comes from deconvolution itself and not the network.
+  --op-n       ours with a different number of sub-exposures N in the operator at test time
+               (trained with N=8, data synthesized with N=64)
 
 Writes outputs/final/rl_robust.csv, op_n.csv.
   python analyze_physics.py --rl-robust --op-n 4 8 16 32 --run ours

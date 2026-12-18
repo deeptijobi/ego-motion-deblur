@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
-# Run every line of a plan file as its own process, all at the same time, then wait.
-# With --gres=gpu:N the lines go to the N GPUs round-robin (line 1 -> GPU 0, line 2 -> GPU 1, ...),
-# so put the heaviest runs first to spread them.
-# A line is the arguments of a python script in deblur/ (e.g. "train.py --model ours --seed 1 --bf16").
-# Lines starting with # are skipped. Each line logs to job_logs/<jobid>_<n>.log.
-# "&&" chains inside a line run in order (e.g. train, then predict).
+# Runs each line of a plan file as a separate process in parallel and waits for all of them.
+# Lines are assigned to GPUs round-robin, so put the heaviest runs first.
+# Each line is a deblur/ script plus args, like "train.py --model ours --seed 1 --bf16";
+# "&&" works inside a line. Lines starting with # are skipped. Logs: job_logs/<jobid>_<n>.log
 #   aicr/submit_limited.sh --partition=rtx-batch --time=12:00:00 aicr/parallel.sbatch aicr/plans/<plan>.txt
 #SBATCH --partition=rtx-devel,rtx-batch,b200-devel,b200-batch
 #SBATCH --gres=gpu:1

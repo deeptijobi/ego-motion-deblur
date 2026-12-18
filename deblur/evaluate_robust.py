@@ -1,22 +1,21 @@
 """
-Robustness to imperfect metadata. Test-time only: the trained
-checkpoints are used unchanged; v, omega and depth handed to the model are perturbed.
+Test how the trained models hold up when v, omega and depth are wrong.
+Checkpoints are not retrained, only the metadata given to them is perturbed.
 
-  python evaluate_robust.py --runs ours nafnet_motion nafnet          # all conditions
+  python evaluate_robust.py --runs ours nafnet_motion nafnet
   python evaluate_robust.py --runs ours --conditions clean motion_noise_0.2 --max-items 100
 
-Conditions (each applied per test image with a fixed seed, so every run sees the same noise):
-  clean                 exact simulator metadata
-  motion_noise_<s>      v += s*|v|*g, omega += s*|omega|*g   (g ~ N(0, I/3): relative error ~ s)
-  motion_scale_<s>      v, omega multiplied by s          (systematic IMU / exposure-time error)
-  depth_scale_<s>       depth multiplied by s             (wrong metric scale, e.g. monocular depth)
-  depth_noise_<s>       depth * exp(s*g) per pixel        (noisy depth sensor)
-  depth_lowres_<f>      depth down-sampled by f, then up  (low-resolution depth sensor)
-  zero_motion           v = omega = 0                     (no metadata at all; A becomes identity)
-Models that do not use metadata (nafnet) give the same number in every condition: the reference.
+Conditions (fixed seed per image so every run gets the same noise):
+  clean               exact metadata
+  motion_noise_<s>    v += s*|v|*g, omega += s*|omega|*g, g ~ N(0, I/3), so ~s relative error
+  motion_scale_<s>    v, omega times s (IMU / exposure time bias)
+  depth_scale_<s>     depth times s (wrong scale, like monocular depth)
+  depth_noise_<s>     depth * exp(s*g) per pixel
+  depth_lowres_<f>    depth downsampled by f then upsampled
+  zero_motion         v = omega = 0, so A is identity
+nafnet doesn't use metadata, so it's only run once as the reference.
 
-Metrics as in evaluation.py: 8-bit output, 32 px border ignored, vs synth/<split>/.../sharp.
-Writes outputs/robust_<split>.csv (one row per image, run, condition) and prints a table.
+Same PSNR as evaluation.py (8-bit, 32 px border). Writes outputs/robust_<split>.csv.
 """
 import argparse
 import csv
@@ -43,7 +42,7 @@ DEFAULT_CONDITIONS = (
 
 
 def perturb(batch, condition, seed):
-    """Copy of the batch with v / omega / depth perturbed according to `condition`."""
+    """Copy of batch with v / omega / depth perturbed by condition."""
     b = dict(batch)
     if condition == "clean":
         return b
@@ -74,7 +73,7 @@ def perturb(batch, condition, seed):
 
 
 def psnr8(pred, sharp):
-    """PSNR of the 8-bit-rounded prediction, border ignored (as evaluation.py)."""
+    """PSNR after rounding to 8 bit, border cropped, same as evaluation.py."""
     p = (pred.clamp(0, 1) * 255).round() / 255
     s = BORDER
     mse = ((p[..., s:-s, s:-s] - sharp[..., s:-s, s:-s]) ** 2).mean().item()
@@ -124,7 +123,7 @@ def main():
         wr.writerows(rows)
     print(f"wrote {out_path}")
 
-    # summary: condition x run (metadata-free runs shown once, as the reference)
+    # condition x run table, nafnet repeated in every row as the reference
     print(f"\nmean PSNR (dB), {args.split}")
     runs = list(dict.fromkeys(r["run"] for r in rows))
     cw = max(18, max(len(r) for r in runs) + 2)
