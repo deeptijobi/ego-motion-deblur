@@ -2,10 +2,10 @@
 Download the TartanAir V1 zips we use (Hard, left camera, image + depth) from the AirLab
 server (anonymous) and unzip into <root>/data.
 
-  python aicr/download_tartanair.py <project_root> [--envs a b c]
+  python tools/download_tartanair.py <project_root> [--envs a b c]
 
 Each zip is one stream since the server returns 412 for ranged requests. Already finished
-zips are skipped. Extracted files get the current mtime, which is what we want on scratch.
+zips are skipped. Extracted files get the current mtime.
 """
 import argparse
 import os

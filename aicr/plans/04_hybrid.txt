@@ -1,2 +1,0 @@
-# hybrid: unrolled operator + motion field as extra denoiser input
-train.py --model ours_motion --preload --time-limit 3.6 && train.py --model ours_motion --predict

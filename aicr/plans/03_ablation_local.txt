@@ -1,4 +1,0 @@
-# lighter ablations, fit on the local 16 GB GPU: aicr/run_local.sh aicr/plans/03_ablation_local.txt
-train.py --model ours --steps 3 && train.py --model ours --steps 3 --predict
-train.py --model nafnet --width 32 --preload && train.py --model nafnet --width 32 --predict
-train.py --model nafnet_motion --width 32 --preload && train.py --model nafnet_motion --width 32 --predict

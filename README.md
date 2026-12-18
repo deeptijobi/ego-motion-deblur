@@ -17,9 +17,7 @@ Contents
   deblur/                 all source code (described below)
   tools/export_weights.py strips optimizer state from checkpoints (how we made the
                           shared weight files)
-  aicr/                   Slurm scripts we used on a GPU cluster (paths inside are specific
-                          to that cluster; not needed to reproduce anything), and
-                          aicr/download_tartanair.py, which downloads the TartanAir zips
+  tools/download_tartanair.py downloads and unpacks the TartanAir zips
   runs/                   put the trained weights here (runs/<model>/best.pt), see below
   outputs/                CSVs and text results are written here
   (created by the scripts: data/, data_zips/, synth/, preds/, figs/)
@@ -93,7 +91,7 @@ Environment
   a) Download TartanAir V1 (Hard difficulty, left camera, images + depth) for the five
      environments we use (office, hospital, carwelding, abandonedfactory, japanesealley),
      about 16 GB, from the public AirLab server:
-         python aicr/download_tartanair.py .
+         python tools/download_tartanair.py .
      This writes data_zips/ and unpacks to data/<env>/Hard/P*/{image_left,depth_left,
      pose_left.txt}. (TartanAir: https://theairlab.org/tartanair-dataset/)
   b) Synthesize the blurry dataset (about 1 hour on one GPU; seeded per sample):
@@ -157,6 +155,5 @@ Notes
     as the blurry input), ignoring a 32 px border (warp padding). Same code in all scripts.
   * The operator in the network is simpler than the synthesis on purpose (8 vs 64
     sub-exposures, constant velocity vs the true trajectory, no noise or saturation).
-  * The aicr/ scripts show how we ran the long jobs (Slurm, one GPU per job). They are
-    not needed; every command above runs on a single local GPU.
+  * Every command above runs on a single local GPU.
   * NAFNet code follows the official implementation (https://github.com/megvii-research/NAFNet).

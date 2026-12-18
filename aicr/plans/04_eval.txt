@@ -1,3 +1,0 @@
-# after 02 + 03: metrics for every run and the metadata robustness sweep
-evaluation.py --models ours ours_s1 ours_s2 nafnet nafnet_s1 nafnet_s2 nafnet_motion nafnet_motion_s1 nafnet_motion_s2 ours_K3 ours_K8 nafnet_w32 ours_w32 nafnet_motion_w32
-evaluate_robust.py --runs ours nafnet_motion nafnet

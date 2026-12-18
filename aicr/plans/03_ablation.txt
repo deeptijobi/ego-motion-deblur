@@ -1,4 +1,0 @@
-# the two heavy ablations on AICR. The rest (ours K3, nafnet w32, nafnet_motion w32)
-# run locally, see 03_ablation_local.txt
-train.py --model ours --width 32 --preload --time-limit 6.8 && train.py --model ours --width 32 --predict
-train.py --model ours --steps 8 --preload --time-limit 6.8 && train.py --model ours --steps 8 --predict

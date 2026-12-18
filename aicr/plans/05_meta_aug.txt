@@ -1,3 +1,0 @@
-# train with noisy metadata (--meta-noise), ours vs nafnet_motion
-train.py --model ours --meta-noise --preload --time-limit 3.5 && train.py --model ours --meta-noise --predict
-train.py --model nafnet_motion --meta-noise --preload --time-limit 3.5 && train.py --model nafnet_motion --meta-noise --predict
