@@ -6,3 +6,5 @@ preds/
 outputs/
 __pycache__/
 *.pyc
+preds_aicr/
+runs_aicr/

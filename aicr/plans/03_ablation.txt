@@ -1,8 +1,4 @@
-# Job B: unrolled-steps ablation and width 32 (compute-matched NAFNet: width 32 costs about as much
-# per image as ours at width 16 with 5 steps; ours / nafnet_motion at width 32 = scale-up check).
-# Submit with --gres=gpu:3; heaviest first (round-robin over GPUs).
-train.py --model ours --width 32 --preload --time-limit 9 && train.py --model ours --width 32 --predict
-train.py --model ours --steps 8 --preload --time-limit 9 && train.py --model ours --steps 8 --predict
-train.py --model ours --steps 3 --preload --time-limit 9 && train.py --model ours --steps 3 --predict
-train.py --model nafnet --width 32 --preload --time-limit 9 && train.py --model nafnet --width 32 --predict
-train.py --model nafnet_motion --width 32 --preload --time-limit 9 && train.py --model nafnet_motion --width 32 --predict
+# Job B (AICR): the two heaviest ablation runs. The light ones (ours K3, nafnet w32,
+# nafnet_motion w32) run on the local RTX 5060 Ti: aicr/plans/03_ablation_local.txt.
+train.py --model ours --width 32 --preload --time-limit 6.8 && train.py --model ours --width 32 --predict
+train.py --model ours --steps 8 --preload --time-limit 6.8 && train.py --model ours --steps 8 --predict

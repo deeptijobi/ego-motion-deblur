@@ -1,0 +1,3 @@
+# Final report: metadata-noise augmented training (train.py --meta-noise), ours vs physics-as-input.
+train.py --model ours --meta-noise --preload --time-limit 3.5 && train.py --model ours --meta-noise --predict
+train.py --model nafnet_motion --meta-noise --preload --time-limit 3.5 && train.py --model nafnet_motion --meta-noise --predict

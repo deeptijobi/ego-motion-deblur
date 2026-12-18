@@ -61,6 +61,7 @@ CFG = dict(
     preload=False,
     grad_clip=1.0,
     seed=0,
+    meta_noise=False,   # final report: train with perturbed v / omega / depth (augment_meta)
 )
 QUICK = dict(iters=300, log_every=20, val_every=100, max_val=20)
 
@@ -167,11 +168,12 @@ def run_model(model, name, batch, device, amp, amp_dtype="fp16"):
                                       batch["omega"].to(device), batch["T"].to(device),
                                       batch["K"].to(device))
             out = model(blur, motion)
-        elif name == "ours":
+        elif name in ("ours", "ours_motion"):
             with torch.autocast(device.type, enabled=False):     # geometry in fp32
-                op = BlurOperator(batch["depth"].to(device), batch["v"].to(device),
-                                  batch["omega"].to(device), batch["T"].to(device),
-                                  batch["K"].to(device))
+                geo = [batch[k].to(device) for k in ("depth", "v", "omega", "T", "K")]
+                op = BlurOperator(*geo)
+                if name == "ours_motion":                         # hybrid: denoiser also sees motion
+                    op.motion = motion_field(*geo)
             y_lin = srgb_to_linear_t(blur)
             out = linear_to_srgb_t(model(y_lin, op).float())
         else:
@@ -212,15 +214,41 @@ def cosine_lr(it, cfg):
     return cfg["lr_min"] + 0.5 * (cfg["lr"] - cfg["lr_min"]) * (1 + math.cos(math.pi * t))
 
 
+def augment_meta(batch):
+    """
+    Metadata augmentation for training (cfg meta_noise): each sample keeps the exact
+    simulator metadata with probability 1/2; otherwise it gets, independently,
+      motion scale  v, omega *= s,   log s ~ U(-log 1.25, log 1.25)   (IMU / exposure-time gain)
+      motion noise  v += sigma*|v|*g, omega likewise, sigma ~ U(0, 0.2)
+      depth scale   depth *= s,      log s ~ U(-log 1.5, log 1.5)     (metric-scale error)
+      depth noise   depth *= exp(0.1*g) per pixel
+    The test-time conditions of evaluate_robust.py go beyond these ranges (motion noise 0.5,
+    depth scale 0.5 / 2), so those are out-of-distribution for the augmented model too.
+    """
+    v, w, Z = batch["v"].clone(), batch["omega"].clone(), batch["depth"].clone()
+    B = v.shape[0]
+    on = (torch.rand(B) < 0.5).float()
+    u = lambda lo, hi: lo + (hi - lo) * torch.rand(B)
+    sm = torch.exp(on * u(-math.log(1.25), math.log(1.25)))[:, None]
+    sig = (on * u(0.0, 0.2))[:, None]
+    v = sm * v + sig * v.norm(dim=1, keepdim=True) * torch.randn_like(v) / 3 ** 0.5
+    w = sm * w + sig * w.norm(dim=1, keepdim=True) * torch.randn_like(w) / 3 ** 0.5
+    sd = torch.exp(on * u(-math.log(1.5), math.log(1.5)))[:, None, None]
+    Z = Z * sd * torch.exp(0.1 * on[:, None, None] * torch.randn_like(Z))
+    return dict(batch, v=v, omega=w, depth=Z.clamp(0.05, 100.0))
+
+
 def run_name(name, cfg):
     """Default run folder: the model name, plus every option that differs from CFG."""
     parts = [name]
     if cfg["width"] != CFG["width"]:
         parts.append(f"w{cfg['width']}")
-    if name == "ours" and cfg["n_steps"] != CFG["n_steps"]:
+    if name in ("ours", "ours_motion") and cfg["n_steps"] != CFG["n_steps"]:
         parts.append(f"K{cfg['n_steps']}")
     if cfg["seed"] != CFG["seed"]:
         parts.append(f"s{cfg['seed']}")
+    if cfg.get("meta_noise"):
+        parts.append("aug")
     return "_".join(parts)
 
 
@@ -289,6 +317,8 @@ def train(name, quick, cfg, run):
                 g["lr"] = lr
 
             sharp = batch["sharp"].to(device, non_blocking=True)
+            if cfg.get("meta_noise"):
+                batch = augment_meta(batch)
             out = run_model(model, name, batch, device, cfg["amp"], cfg["amp_dtype"])
             loss = F.l1_loss(out, sharp)
             if not torch.isfinite(loss):
@@ -309,7 +339,7 @@ def train(name, quick, cfg, run):
                 t_last = time.time()
                 mem = torch.cuda.max_memory_allocated() / 2**30 if device.type == "cuda" else 0.0
                 alphas = (" ".join(f"{a:.3f}" for a in model.alphas().tolist())
-                          if name == "ours" else "")
+                          if name in ("ours", "ours_motion") else "")
                 print(f"it {it:6d}  loss {loss_sum / loss_n:.4f}  lr {lr:.2e}  "
                       f"{s_it:.3f} s/it  mem {mem:.2f} GB" + (f"  alphas {alphas}" if alphas else ""),
                       flush=True)
@@ -352,6 +382,7 @@ def load_run(run, device):
     return model, name, cfg, ck
 
 
+@torch.no_grad()
 def predict(run, split="test"):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model, name, cfg, ck = load_run(run, device)
@@ -362,7 +393,7 @@ def predict(run, split="test"):
     for n, batch in enumerate(dl):
         row = ds.rows[int(batch["idx"][0])]
         out = run_model(model, name, batch, device, amp, cfg["amp_dtype"])[0].clamp(0, 1)
-        out8 = (out.cpu().numpy().transpose(1, 2, 0) * 255).round().astype(np.uint8)
+        out8 = (out.detach().float().cpu().numpy().transpose(1, 2, 0) * 255).round().astype(np.uint8)
         dst = os.path.join(PREDS_ROOT, run, row["blur"])
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         Image.fromarray(out8).save(dst)
@@ -392,10 +423,12 @@ if __name__ == "__main__":
     ap.add_argument("--time-limit", type=float, default=CFG["time_limit_h"], help="hours")
     ap.add_argument("--bf16", action="store_true")
     ap.add_argument("--preload", action="store_true")
+    ap.add_argument("--meta-noise", action="store_true", help="train with perturbed metadata")
     args = ap.parse_args()
     cfg = dict(CFG, width=args.width, n_steps=args.steps, seed=args.seed, batch=args.batch,
                iters=args.iters, num_workers=args.workers, time_limit_h=args.time_limit,
-               amp_dtype="bf16" if args.bf16 else "fp16", preload=args.preload)
+               amp_dtype="bf16" if args.bf16 else "fp16", preload=args.preload,
+               meta_noise=args.meta_noise)
     run = args.run or run_name(args.model, cfg)
     if args.predict:
         predict(run, args.split)

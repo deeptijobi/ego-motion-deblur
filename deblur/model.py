@@ -284,7 +284,25 @@ class NAFNetMotion(NAFNet):
         return x[:, :, :H, :W]
 
 
-MODELS = ("ours", "nafnet", "nafnet_motion")
+class UnrolledDeblurMotion(UnrolledDeblur):
+    """
+    Hybrid (final report): the unrolled network of UnrolledDeblur, but the shared denoiser
+    is a NAFNetMotion that also sees the motion field in every step, i.e. the explicit
+    operator *and* physics as input. The motion field is computed once per batch from the
+    same geometry as the operator and attached to it as op.motion.
+    """
+
+    def __init__(self, n_steps=5, alpha_init=1.0, use_checkpoint=True, width=16):
+        super().__init__(n_steps, alpha_init, use_checkpoint, width)
+        self.denoiser = NAFNetMotion(width=width)
+
+    def step(self, x, y, op, k):
+        x = x.float()
+        x = x - self.alphas()[k] * op.AT(op.A(x) - y.float()) / op.colsum
+        return self.denoiser(x, op.motion)
+
+
+MODELS = ("ours", "nafnet", "nafnet_motion", "ours_motion")
 
 
 def build_model(name, width=16, n_steps=5):
@@ -298,6 +316,8 @@ def build_model(name, width=16, n_steps=5):
         return NAFNet(**nafnet_cfg(width))
     if name == "nafnet_motion":
         return NAFNetMotion(width=width)
+    if name == "ours_motion":
+        return UnrolledDeblurMotion(n_steps=n_steps, width=width)
     raise ValueError(f"unknown model {name!r}")
 
 
@@ -379,7 +399,8 @@ if __name__ == "__main__":
     for name in MODELS:
         model = build_model(name).to(device).train()
         y = torch.rand(B, 3, h, h, device=device)
-        out = (model(y, op) if name == "ours" else
+        op.motion = motion                                  # used by the hybrid only
+        out = (model(y, op) if name in ("ours", "ours_motion") else
                model(y, motion) if name == "nafnet_motion" else model(y))
         out.mean().backward()
         n = sum(p.numel() for p in model.parameters())

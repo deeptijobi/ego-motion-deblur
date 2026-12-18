@@ -1,0 +1,2 @@
+# Final report: hybrid = unrolled operator + motion-field input to the shared denoiser.
+train.py --model ours_motion --preload --time-limit 3.6 && train.py --model ours_motion --predict
