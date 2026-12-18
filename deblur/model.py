@@ -286,7 +286,7 @@ class NAFNetMotion(NAFNet):
 
 class UnrolledDeblurMotion(UnrolledDeblur):
     """
-    Hybrid (final report): the unrolled network of UnrolledDeblur, but the shared denoiser
+    Hybrid: the unrolled network of UnrolledDeblur, but the shared denoiser
     is a NAFNetMotion that also sees the motion field in every step, i.e. the explicit
     operator *and* physics as input. The motion field is computed once per batch from the
     same geometry as the operator and attached to it as op.motion.
