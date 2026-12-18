@@ -1,5 +1,4 @@
 """
-Final-report metrics beyond evaluation.py (test split), per image and model:
 
   lpips       LPIPS (AlexNet, v0.1), perceptual distance, lower is better
   ssim_rgb    SSIM as in evaluation.py: RGB, 7x7 uniform window (skimage default)
