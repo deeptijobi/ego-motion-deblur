@@ -11,9 +11,6 @@ import os
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-# ---------------------------------------------------------------------------
-# Paths (edit if your folder layout differs)
-# ---------------------------------------------------------------------------
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_PATH = os.path.join(PROJECT_ROOT, "data")
 POSE_FILE = os.path.join(DATA_PATH, "office", "Hard","P000", "pose_left.txt")
