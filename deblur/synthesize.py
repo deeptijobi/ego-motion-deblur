@@ -42,8 +42,7 @@ from blur import (srgb_to_linear, linear_to_srgb, to_sampling_grid, blur_linear,
 # ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
-# All paths are relative to the project folder (the parent of deblur/),
-# so the whole GroupProj folder can be copied to another machine as is.
+
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_ROOT = os.path.join(PROJECT_ROOT, "data")
 SYNTH_ROOT = os.path.join(PROJECT_ROOT, "synth")
